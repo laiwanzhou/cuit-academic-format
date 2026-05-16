@@ -1239,3 +1239,130 @@ class LLMReportQualityTests(unittest.TestCase):
             self.assertIn("是", body)
             self.assertIn("否", body)
 
+
+    # ---- CSS rendering tests ----
+
+    def test_css_no_double_braces(self):
+        """Generated HTML must not contain double-brace CSS."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            # CSS braces must NOT be doubled in output
+            self.assertNotIn("body {{", html_text)
+            self.assertNotIn("table {{", html_text)
+            self.assertNotIn("th, td {{", html_text)
+
+    def test_css_contains_valid_table_styles(self):
+        """CSS must contain valid table styling."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("border-collapse: collapse", html_text)
+            self.assertIn("border: 1px solid", html_text)
+            self.assertIn(".summary-card {", html_text)
+            self.assertIn(".issue-card {", html_text)
+
+    def test_html_has_multiple_tables(self):
+        """HTML must contain at least 3 tables."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [
+                            {"type": "title_format", "severity": "medium", "evidence_exact_quote": "test", "spec_basis": "spec", "suggestion": "fix"}
+                        ],
+                        "manual_layout_checks": [
+                            {"item": "test", "reason": "test", "check_method": "test", "risk_level": "low"}
+                        ],
+                        "rejected_or_unverified_claims": [
+                            {"claim": "test", "rejected_reason": "test", "reject_category": "debug_only"}
+                        ],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            table_count = html_text.count("<table")
+            self.assertGreaterEqual(table_count, 3, f"Expected at least 3 tables, got {table_count}")
+
+    def test_html_has_card_classes(self):
+        """HTML must use card CSS classes."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [
+                            {"type": "title_format", "severity": "medium", "evidence_exact_quote": "test", "spec_basis": "spec", "suggestion": "fix"}
+                        ],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn('class="summary-card"', html_text)
+            self.assertIn('class="issue-card"', html_text)
+

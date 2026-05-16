@@ -5048,22 +5048,22 @@ def write_llm_review_separate_html(llm_review: dict[str, object], path: Path) ->
 <meta charset="utf-8">
 <title>LLM 格式审查报告</title>
 <style>
-body {{{{ font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif; margin: 24px; line-height: 1.7; color: #111827; background: #ffffff; }}}}
-h1, h2, h3 {{{{ color: #111827; }}}}
-.summary-card {{{{ background: #f0f7ff; border-left: 4px solid #3b82f6; padding: 12px 16px; margin: 12px 0 20px 0; border-radius: 6px; }}}}
-.summary-card ul {{{{ margin: 8px 0; padding-left: 20px; }}}}
-.note {{{{ color: #374151; background: #f9fafb; border-left: 4px solid #9ca3af; padding: 8px 12px; margin: 12px 0; }}}}
-.empty-note {{{{ color: #6b7280; background: #f9fafb; padding: 8px 12px; border-radius: 6px; display: block; }}}}
-table {{{{ border-collapse: collapse; width: 100%; table-layout: fixed; margin: 12px 0 20px 0; }}}}
-th, td {{{{ border: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; word-break: break-word; }}}}
-th {{{{ background: #f3f4f6; font-weight: 600; }}}}
-tr:nth-child(even) td {{{{ background: #f9fafb; }}}}
-.issue-card {{{{ border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; margin: 14px 0; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}}}
-.issue-card h3 {{{{ margin-top: 0; }}}}
-pre, .pre {{{{ white-space: pre-wrap; word-break: break-word; background: #f9fafb; padding: 8px; border-radius: 6px; border: 1px solid #e5e7eb; font-family: inherit; }}}}
-.muted {{{{ color: #6b7280; font-size: 0.92em; }}}}
-details {{{{ margin: 16px 0; padding: 8px 12px; border: 1px solid #e5e7eb; border-radius: 6px; background: #fafafa; }}}}
-summary {{{{ cursor: pointer; font-weight: 600; }}}}
+body {{ font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif; margin: 24px; line-height: 1.7; color: #111827; background: #ffffff; }}
+h1, h2, h3 {{ color: #111827; }}
+.summary-card {{ background: #f0f7ff; border-left: 4px solid #3b82f6; padding: 12px 16px; margin: 12px 0 20px 0; border-radius: 6px; }}
+.summary-card ul {{ margin: 8px 0; padding-left: 20px; }}
+.note {{ color: #374151; background: #f9fafb; border-left: 4px solid #9ca3af; padding: 8px 12px; margin: 12px 0; }}
+.empty-note {{ color: #6b7280; background: #f9fafb; padding: 8px 12px; border-radius: 6px; display: block; }}
+table {{ border-collapse: collapse; width: 100%; table-layout: fixed; margin: 12px 0 20px 0; }}
+th, td {{ border: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; word-break: break-word; }}
+th {{ background: #f3f4f6; font-weight: 600; }}
+tr:nth-child(even) td {{ background: #f9fafb; }}
+.issue-card {{ border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; margin: 14px 0; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}
+.issue-card h3 {{ margin-top: 0; }}
+pre, .pre {{ white-space: pre-wrap; word-break: break-word; background: #f9fafb; padding: 8px; border-radius: 6px; border: 1px solid #e5e7eb; font-family: inherit; }}
+.muted {{ color: #6b7280; font-size: 0.92em; }}
+details {{ margin: 16px 0; padding: 8px 12px; border: 1px solid #e5e7eb; border-radius: 6px; background: #fafafa; }}
+summary {{ cursor: pointer; font-weight: 600; }}
 </style>
 </head>
 <body>
