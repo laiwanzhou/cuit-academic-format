@@ -896,6 +896,20 @@ def find_body_cjk_spacing_issues(text: str) -> list[str]:
     return [f"{text} -> {normalized}"]
 
 
+def body_cjk_spacing_problem_summary(text: str, normalized: str) -> str:
+    samples: list[str] = []
+    for match in re.finditer(rf"([{CJK_SPACING_BOUNDARY}])\s+|(\s+)([{CJK_SPACING_BOUNDARY}])", text):
+        start = max(match.start() - 8, 0)
+        end = min(match.end() + 8, len(text))
+        sample = text[start:end].strip()
+        if sample and sample not in samples:
+            samples.append(sample)
+        if len(samples) >= 3:
+            break
+    sample_text = "；示例：" + " / ".join(samples) if samples else ""
+    return f"正文存在中文两端多余手动空格，已删除这些空格。{sample_text}"
+
+
 def _apply_text_to_runs(paragraph, new_text: str) -> None:
     runs = list(paragraph.runs)
     if not runs:
@@ -1191,14 +1205,14 @@ def paragraph_format_differences(paragraph, rule: Rule | None) -> list[str]:
         else:
             differences.append(f"悬挂缩进：当前 {value_label(actual_hanging_chars, '字符')}，应为 {rule.hanging_indent_chars}字符（w:hangingChars）。")
     before, after = spacing_before_after_pt(paragraph)
-    if rule.space_before_pt is not None and not approx(before, rule.space_before_pt):
+    if rule.space_before_pt is not None and not spacing_matches(before, rule.space_before_pt):
         differences.append(f"段前：当前 {value_label(before, 'pt')}，应为 {rule.space_before_pt}pt")
-    if rule.space_after_pt is not None and not approx(after, rule.space_after_pt):
+    if rule.space_after_pt is not None and not spacing_matches(after, rule.space_after_pt):
         differences.append(f"段后：当前 {value_label(after, 'pt')}，应为 {rule.space_after_pt}pt")
     before_lines, after_lines = spacing_before_after_lines(paragraph)
-    if rule.space_before_lines is not None and not approx(before_lines, rule.space_before_lines, tolerance=0.02):
+    if rule.space_before_lines is not None and not spacing_matches(before_lines, rule.space_before_lines, tolerance=0.02):
         differences.append(f"段前：当前 {value_label(before_lines, '行')}，应为 {rule.space_before_lines}行")
-    if rule.space_after_lines is not None and not approx(after_lines, rule.space_after_lines, tolerance=0.02):
+    if rule.space_after_lines is not None and not spacing_matches(after_lines, rule.space_after_lines, tolerance=0.02):
         differences.append(f"段后：当前 {value_label(after_lines, '行')}，应为 {rule.space_after_lines}行")
     return differences
 
@@ -1243,6 +1257,12 @@ def approx(actual: float | None, expected: float | None, tolerance: float = 0.4)
     return abs(actual - expected) <= tolerance
 
 
+def spacing_matches(actual: float | None, expected: float | None, tolerance: float = 0.4) -> bool:
+    if expected == 0 and actual is None:
+        return True
+    return approx(actual, expected, tolerance)
+
+
 def paragraph_matches(paragraph, rule: Rule) -> bool:
     fmt = common_run_format(paragraph)
     pf = paragraph.paragraph_format
@@ -1277,14 +1297,14 @@ def paragraph_matches(paragraph, rule: Rule) -> bool:
         if has_twips_hanging_indent(paragraph):
             return False
     before, after = spacing_before_after_pt(paragraph)
-    if rule.space_before_pt is not None and not approx(before, rule.space_before_pt):
+    if rule.space_before_pt is not None and not spacing_matches(before, rule.space_before_pt):
         return False
-    if rule.space_after_pt is not None and not approx(after, rule.space_after_pt):
+    if rule.space_after_pt is not None and not spacing_matches(after, rule.space_after_pt):
         return False
     before_lines, after_lines = spacing_before_after_lines(paragraph)
-    if rule.space_before_lines is not None and not approx(before_lines, rule.space_before_lines, tolerance=0.02):
+    if rule.space_before_lines is not None and not spacing_matches(before_lines, rule.space_before_lines, tolerance=0.02):
         return False
-    if rule.space_after_lines is not None and not approx(after_lines, rule.space_after_lines, tolerance=0.02):
+    if rule.space_after_lines is not None and not spacing_matches(after_lines, rule.space_after_lines, tolerance=0.02):
         return False
     return True
 
@@ -3641,17 +3661,18 @@ def collect_issues(document: Document) -> list[Issue]:
         if key == "body":
             normalized_text = normalize_body_cjk_spacing(text)
             if normalized_text != text:
+                spacing_problem = body_cjk_spacing_problem_summary(text, normalized_text)
                 issues.append(
                     Issue(
                         paragraph_index=idx,
                         rule_key="body_cjk_spacing",
                         text_type="body paragraph CJK spacing",
                         text_excerpt=text[:160],
-                        current=text,
+                        current=spacing_problem,
                         expected=BODY_CJK_SPACING_EXPECTED,
                         message=(
                             "文本类型：body paragraph CJK spacing\n"
-                            f"当前问题：{text}\n"
+                            f"当前问题：{spacing_problem}\n"
                             f"应改为：{normalized_text}"
                         ),
                         category="body-spacing",

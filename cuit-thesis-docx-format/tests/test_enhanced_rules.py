@@ -40,6 +40,41 @@ def test_body_cjk_spacing_only_for_body():
     assert len(spacing) >= 1
 
 
+def test_body_zero_spacing_can_be_implicit():
+    mod = load_module()
+    doc = mod.Document()
+    paragraph = doc.add_paragraph()
+    run = paragraph.add_run("正文段落用于检查默认段前段后。")
+    rule = mod.RULES["body"]
+    mod.set_run_font(run, rule)
+    paragraph.alignment = rule.alignment
+    paragraph.paragraph_format.line_spacing = mod.Pt(rule.line_spacing_pt)
+    mod._set_first_line_indent_chars(paragraph, rule.first_line_indent_chars)
+
+    differences = mod.paragraph_format_differences(paragraph, rule)
+
+    assert "段前" not in "；".join(differences)
+    assert "段后" not in "；".join(differences)
+    assert mod.paragraph_matches(paragraph, rule)
+
+
+def test_body_cjk_spacing_comment_does_not_expand_full_paragraph():
+    mod = load_module()
+    text = (
+        "Toe与Mohamed Diouf，则共同提出了一种基于集成学习的软件安全漏洞预测方法；"
+        "这套方法把随机森林、XGBoost、LightGBM和深度神经网络等多种模型做了深度结合；"
+        "从最终的实验结果数据能看到，XGBoost模型取得了最佳性能。"
+    )
+    normalized = mod.normalize_body_cjk_spacing(text)
+    summary = mod.body_cjk_spacing_problem_summary(text, normalized)
+    lines = mod._issue_problem_lines(summary)
+
+    assert len(lines) == 1
+    assert lines[0].startswith("正文存在中文两端多余手动空格")
+    assert "这套方法把随机森林" not in lines[0]
+    assert "从最终的实验结果" not in lines[0]
+
+
 def test_section_boundary_extra_author_bio_warning_not_module():
     mod = load_module()
     texts = [
