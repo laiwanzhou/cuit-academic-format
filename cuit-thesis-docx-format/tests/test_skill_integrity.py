@@ -581,6 +581,788 @@ class LLMReviewHtmlFallbackRenderTests(unittest.TestCase):
             )
             html_text = html_path.read_text(encoding="utf-8")
             self.assertIn("主链路尝试模型", html_text)
-            self.assertIn("实际生成审查内容模型", html_text)
+            self.assertIn("实际审查模型", html_text)
             self.assertIn("qwen3.6-plus", html_text)
-            self.assertIn("fallback_text", html_text)
+            self.assertIn("回退为文本摘要审查", html_text)
+
+
+
+class LightweightFileIdPromptTests(unittest.TestCase):
+    def load_checker_module(self):
+        module_path = ROOT / "scripts" / "cuit_thesis_docx_format.py"
+        spec = importlib.util.spec_from_file_location("cuit_thesis_docx_format", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    def test_evidence_first_prompt_excludes_long_text_fields(self):
+        """_build_evidence_first_fileid_prompt must not contain long text fields."""
+        module = self.load_checker_module()
+        prompt = module._build_evidence_first_fileid_prompt()
+        forbidden = [
+            "spec_text=",
+            "target_docx_structure=",
+            "deterministic_summary=",
+            "risk_summary=",
+            "fixed_docx_structure",
+            "Specification text",
+            "High risk findings",
+        ]
+        for term in forbidden:
+            self.assertNotIn(term, prompt, f"Lightweight prompt must not contain '{term}'")
+
+    def test_lightweight_prompt_contains_evidence_rules(self):
+        """Lightweight prompt should contain evidence-first instructions."""
+        module = self.load_checker_module()
+        prompt = module._build_evidence_first_fileid_prompt()
+        required = [
+            "证据规则",
+            "text_verified_issues",
+            "逐字原文证据",
+            "manual_layout_checks",
+            "不得编造",
+            "rejected_or_unverified_claims",
+        ]
+        for term in required:
+            self.assertIn(term, prompt, f"Lightweight prompt must contain '{term}'")
+
+    def test_lightweight_prompt_returns_valid_json_prefix(self):
+        """Lightweight prompt starts with JSON schema."""
+        module = self.load_checker_module()
+        prompt = module._build_evidence_first_fileid_prompt()
+        self.assertTrue(prompt.strip().startswith("{"), "Prompt should start with JSON schema")
+        self.assertIn('"text_verified_issues"', prompt[:2000])
+
+
+class QwenLongPromptSeparationTests(unittest.TestCase):
+    def load_checker_module(self):
+        module_path = ROOT / "scripts" / "cuit_thesis_docx_format.py"
+        spec = importlib.util.spec_from_file_location("cuit_thesis_docx_format", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    def test_build_llm_user_prompt_is_only_for_fallback(self):
+        """_build_llm_user_prompt must contain long text fields (for fallback use only)."""
+        module = self.load_checker_module()
+        prompt = module._build_llm_user_prompt(
+            {
+                "spec_text": "test spec",
+                "summary": {},
+                "table_risks": [],
+                "figure_risks": [],
+                "blank_or_page_risks": [],
+            },
+            fallback_used=True,
+        )
+        self.assertIn("spec_text=", prompt)
+        self.assertIn("deterministic_summary=", prompt)
+
+    def test_review_mode_qwen_long_vs_fallback(self):
+        """Verify review_mode is set correctly for each path."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as td:
+            spec = Path(td) / "spec.docx"
+            fixed = Path(td) / "fixed.docx"
+            spec.write_bytes(b"pk")
+            fixed.write_bytes(b"pk")
+
+            # Case 1: upload fails -> fallback_summary
+            module.probe_dashscope_document_upload_support = lambda *_a, **_k: {
+                "supported": False,
+                "reason": "upload_error",
+            }
+            module.call_openai_compatible_chat = lambda **_k: {
+                "choices": [{"message": {"content": '{"overall_result":"needs_manual_review","overall_risk":"medium","basis":{}}'}}]
+            }
+            out = module.run_qwen_docx_review(
+                config=module.LLMReviewConfig(enabled=True),
+                api_key="k",
+                candidates={"spec_docx_path": str(spec), "summary": {"fixed_docx": str(fixed)}},
+            )
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(out["review"]["basis"]["review_mode"], "fallback_summary")
+
+            # Case 2: upload succeeds -> qwen_long_fileid_docx
+            module.probe_dashscope_document_upload_support = lambda *_a, **_k: {
+                "supported": True,
+                "method": "file_upload",
+                "file_ids": {"spec": "file-fe-spec", "target": "file-fe-target"},
+            }
+            module.run_qwen_long_docx_review = lambda **_k: '{"overall_result":"pass","overall_risk":"low","basis":{}}'
+            out = module.run_qwen_docx_review(
+                config=module.LLMReviewConfig(enabled=True),
+                api_key="k",
+                candidates={"spec_docx_path": str(spec), "summary": {"fixed_docx": str(fixed)}},
+            )
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(out["review"]["basis"]["review_mode"], "qwen_long_fileid_docx")
+
+
+class LlmReviewHtmlModeMessagesTests(unittest.TestCase):
+    def load_checker_module(self):
+        module_path = ROOT / "scripts" / "cuit_thesis_docx_format.py"
+        spec = importlib.util.spec_from_file_location("cuit_thesis_docx_format", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    def test_html_qwen_long_success_shows_correct_message(self):
+        """When qwen-long file-id succeeds, HTML should show the success message."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                            "fallback_reason": "",
+                        },
+                        "issues": [],
+                        "manual_review_items": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("已成功读取规范文件和目标论文", html_text)
+            self.assertNotIn("本次未能通过 API 直接提交 Word 文档", html_text)
+
+    def test_html_fallback_shows_correct_message(self):
+        """When fallback is used, HTML should show fallback message, not qwen-long success."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen3.6-plus",
+                    "actual_review_model": "qwen3.6-plus",
+                    "review": {
+                        "basis": {
+                            "review_mode": "fallback_summary",
+                            "document_upload_status": "fallback_text",
+                            "fallback_used": True,
+                            "fallback_reason": "doc_model_error:APIError",
+                        },
+                        "issues": [],
+                        "manual_review_items": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("fallback_summary", html_text)
+            self.assertIn("回退文本摘要模式", html_text)
+            self.assertNotIn("qwen-long 读取规范文件 file-id 和论文 file-id 后生成", html_text)
+
+
+
+class ManualReviewItemsFieldCompatibilityTests(unittest.TestCase):
+    def load_checker_module(self):
+        module_path = ROOT / "scripts" / "cuit_thesis_docx_format.py"
+        spec = importlib.util.spec_from_file_location("cuit_thesis_docx_format", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    def test_manual_review_items_new_fields_rendered(self):
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "issues": [],
+                        "manual_review_items": [
+                            {
+                                "issue_type": "formatting",
+                                "category": "section_numbering",
+                                "description": "正文中出现非标准节编号",
+                                "evidence_text": "1.a. 课题背景",
+                                "source": "论文原文证据",
+                                "severity": "high",
+                                "recommendation": "改为 1.1 课题背景",
+                            }
+                        ],
+                        "validation_warnings": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("正文中出现非标准节编号", html_text)
+            self.assertIn("1.a. 课题背景", html_text)
+            self.assertIn("改为 1.1 课题背景", html_text)
+            self.assertIn("section_numbering", html_text)
+            self.assertIn("high", html_text)
+            self.assertIn("论文原文证据", html_text)
+
+    def test_empty_issues_shows_manual_review_hint(self):
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "issues": [],
+                        "manual_review_items": [],
+                        "validation_warnings": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("未发现通过本地证据校验", html_text)
+            self.assertIn("人工版式复核", html_text)
+
+    def test_old_fields_still_compatible(self):
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen3.6-plus",
+                    "actual_review_model": "qwen3.6-plus",
+                    "review": {
+                        "basis": {
+                            "review_mode": "fallback_summary",
+                            "document_upload_status": "fallback_text",
+                            "fallback_used": True,
+                        },
+                        "issues": [],
+                        "manual_review_items": [
+                            {
+                                "page": "unknown",
+                                "reason": "目录页码需要人工复核",
+                                "suggestion": "在 Word 中更新目录",
+                            }
+                        ],
+                        "validation_warnings": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("目录页码需要人工复核", html_text)
+            self.assertIn("在 Word 中更新目录", html_text)
+
+    def test_manual_review_items_explanation_note_present(self):
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "issues": [],
+                        "manual_review_items": [],
+                        "validation_warnings": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("需要人工打开文档核对", html_text)
+            self.assertIn("不会自动执行修改", html_text)
+
+
+class LLMReportQualityTests(unittest.TestCase):
+    """Tests for page matching, Chinese localization, table border checks."""
+
+    def load_checker_module(self):
+        module_path = ROOT / "scripts" / "cuit_thesis_docx_format.py"
+        spec = importlib.util.spec_from_file_location("cuit_thesis_docx_format", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    # ---- Page field prompt tests ----
+
+    def test_page_field_in_prompt(self):
+        """Prompt must include page/location_hint instructions."""
+        module = self.load_checker_module()
+        prompt = module._build_evidence_first_fileid_prompt()
+        self.assertIn("page", prompt.lower())
+        self.assertIn("location_hint", prompt)
+        self.assertIn("不得编造页码", prompt)
+
+    # ---- Page display tests ----
+
+    def test_zh_page_unknown(self):
+        module = self.load_checker_module()
+        self.assertEqual(module._zh_page("unknown"), "页码未知")
+        self.assertEqual(module._zh_page(""), "页码未知")
+        self.assertEqual(module._zh_page(None), "页码未知")
+
+    def test_zh_page_number(self):
+        module = self.load_checker_module()
+        self.assertEqual(module._zh_page("3"), "第 3 页")
+        self.assertEqual(module._zh_page("12"), "第 12 页")
+
+    # ---- Error type Chinese tests ----
+
+    def test_zh_issue_type_maps_known_keys(self):
+        module = self.load_checker_module()
+        self.assertEqual(module._zh_issue_type("incorrect_title_format"), "标题编号或标题格式不规范")
+        self.assertEqual(module._zh_issue_type("figure_caption_format"), "图题格式不规范")
+        self.assertEqual(module._zh_issue_type("table_caption_format"), "表题格式不规范")
+        self.assertEqual(module._zh_issue_type("section_numbering_format"), "章节编号格式不规范")
+        self.assertEqual(module._zh_issue_type("whitespace_error"), "文本空白或间距异常")
+
+    def test_html_body_no_english_type_names(self):
+        """HTML body should not expose raw English type keys."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [
+                            {
+                                "type": "incorrect_title_format",
+                                "severity": "high",
+                                "page": "unknown",
+                                "evidence_exact_quote": "第1章 绪论",
+                                "spec_basis": "规范要求",
+                                "suggestion": "修改标题编号",
+                            }
+                        ],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            # The Chinese label should appear
+            self.assertIn("标题编号或标题格式不规范", html_text)
+            # The detail card shows original_type in muted style - this is intentional
+            self.assertIn("原始类型", html_text)
+            # But the summary table should not show raw English type
+            # Split at the detail cards section to check the summary table area
+            body_before_cards = html_text.split("文本证据明确问题详情")[0]
+            self.assertNotIn("incorrect_title_format", body_before_cards)
+            self.assertNotIn("missing_figure_caption_format", body_before_cards)
+            self.assertNotIn("missing_table_caption_format", body_before_cards)
+            self.assertNotIn("inconsistent_chapter_title", body_before_cards)
+
+    # ---- Evidence page matching tests ----
+
+    def test_assign_pages_to_text_issues_normalized_match(self):
+        """Normalized evidence should match against page texts."""
+        module = self.load_checker_module()
+        review = {
+            "text_verified_issues": [
+                {
+                    "evidence_exact_quote": "2 . 1  开发环境",
+                    "type": "title_format",
+                }
+            ]
+        }
+        page_texts = [
+            {"page": 3, "text": "2.1 开发环境 本章介绍开发所使用的工具和环境配置。"},
+        ]
+        module._assign_pages_to_text_issues(review, page_texts)
+        issue = review["text_verified_issues"][0]
+        self.assertEqual(issue["page"], "3")
+        self.assertEqual(issue["page_match_source"], "rendered_page_text")
+        self.assertEqual(issue["page_match_mode"], "normalized")
+
+    def test_assign_pages_to_text_issues_no_match(self):
+        """When evidence doesn't match, page stays unknown."""
+        module = self.load_checker_module()
+        review = {
+            "text_verified_issues": [
+                {
+                    "evidence_exact_quote": "完全不存在的文本内容",
+                    "type": "title_format",
+                }
+            ]
+        }
+        page_texts = [
+            {"page": 1, "text": "一些完全不相关的内容。"},
+        ]
+        module._assign_pages_to_text_issues(review, page_texts)
+        issue = review["text_verified_issues"][0]
+        self.assertEqual(issue["page"], "unknown")
+        self.assertEqual(issue["page_match_source"], "unknown")
+
+    # ---- Three-line table detection tests ----
+
+    def test_inspect_table_borders_detects_inside_v(self):
+        """A table with insideV border should be not_three_line_candidate."""
+        module = self.load_checker_module()
+        from lxml import etree
+        nsmap = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        tbl_xml = (
+            '<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:tblPr>'
+            '<w:tblBorders>'
+            '<w:top w:val="single" w:sz="12"/>'
+            '<w:bottom w:val="single" w:sz="12"/>'
+            '<w:insideH w:val="single" w:sz="6"/>'
+            '<w:insideV w:val="single" w:sz="4"/>'
+            '</w:tblBorders>'
+            '</w:tblPr>'
+            '<w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr>'
+            '</w:tbl>'
+        )
+        tbl = etree.fromstring(tbl_xml.encode("utf-8"))
+
+        class MockTable:
+            _tbl = tbl
+
+        result = module._inspect_table_borders(MockTable())
+        self.assertEqual(result["status"], "not_three_line_candidate")
+        self.assertIn("竖向边框", result["reason"])
+
+    def test_inspect_table_borders_cell_inside_v(self):
+        """Cell-level vertical borders should also trigger not_three_line_candidate."""
+        module = self.load_checker_module()
+        from lxml import etree
+        tbl_xml = (
+            '<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr>'
+            '<w:tr>'
+            '<w:tc>'
+            '<w:tcPr>'
+            '<w:tcBorders>'
+            '<w:top w:val="single"/>'
+            '<w:bottom w:val="single"/>'
+            '<w:right w:val="single"/>'
+            '<w:left w:val="single"/>'
+            '</w:tcBorders>'
+            '</w:tcPr>'
+            '<w:p><w:r><w:t>Cell</w:t></w:r></w:p>'
+            '</w:tc>'
+            '</w:tr>'
+            '</w:tbl>'
+        )
+        tbl = etree.fromstring(tbl_xml.encode("utf-8"))
+
+        class MockTable:
+            _tbl = tbl
+
+        result = module._inspect_table_borders(MockTable())
+        self.assertEqual(result["status"], "not_three_line_candidate")
+        self.assertIn("竖向边框", result["reason"])
+
+    def test_inspect_table_borders_no_borders_is_unknown(self):
+        """Table with no border info should be unknown."""
+        module = self.load_checker_module()
+        from lxml import etree
+        tbl_xml = (
+            '<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:tblPr></w:tblPr>'
+            '<w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr>'
+            '</w:tbl>'
+        )
+        tbl = etree.fromstring(tbl_xml.encode("utf-8"))
+
+        class MockTable:
+            _tbl = tbl
+
+        result = module._inspect_table_borders(MockTable())
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("未在直接 OOXML", result["reason"])
+
+    # ---- Manual layout checks merge test ----
+
+    def test_table_border_checks_in_html(self):
+        """Deterministic table border checks should appear in manual_layout_checks in HTML."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [],
+                        "manual_layout_checks": [
+                            {
+                                "item": "表格三线表格式",
+                                "reason": "表 3.1 用户数据表：检测到竖向边框，可能不是三线表。",
+                                "check_method": "在 Word/WPS 中打开该表，确认是否只保留顶线、表头下线和底线。",
+                                "risk_level": "medium",
+                                "table_index": 0,
+                                "caption": "表 3.1 用户数据表",
+                                "source": "deterministic_ooxml_table_border_check",
+                            }
+                        ],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("表 3.1 用户数据表", html_text)
+            self.assertIn("可能不是三线表", html_text)
+            # Should NOT show generic "三线表格式" alone but with specific table info
+            body = html_text.split("<details>")[0]
+            # The item "表格三线表格式" itself is fine; check reason has specific table info
+            self.assertIn("表 3.1", body)
+
+    # ---- HTML body Chinese-only test ----
+
+    def test_html_body_no_english_labels(self):
+        """HTML visible body (before foldable JSON) should not contain English field names."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "overall_result": "needs_manual_review",
+                        "overall_risk": "low",
+                        "text_verified_issues": [
+                            {
+                                "type": "title_format",
+                                "severity": "medium",
+                                "page": "5",
+                                "evidence_exact_quote": "测试证据",
+                                "spec_basis": "规范",
+                                "suggestion": "修改建议",
+                            }
+                        ],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            # Split before the first <details> (which contains the foldable JSON section)
+            body = html_text.split("<details>")[0]
+            # These English field names should NOT appear in the visible body
+            # (except in muted debug notes intentionally showing original_type)
+            forbidden = [
+                "review_mode",
+                "target_docx_source",
+                "document_upload_status",
+                "fallback_used",
+                "overall_result",
+                "overall_risk",
+                "text_verified_issues",
+                "manual_layout_checks",
+                "rejected_or_unverified_claims",
+                "debug_warnings",
+                "read_check",
+                "evidence_exact_quote",
+                "spec_basis",
+                "page_match_source",
+                "page_match_mode",
+            ]
+            for term in forbidden:
+                self.assertNotIn(term, body, f"HTML visible body must not contain '{term}'")
+            # True/False should not appear as bare words in visible body
+            self.assertNotIn("True", body)
+            self.assertNotIn("False", body)
+            # Risk levels should not appear as English
+            self.assertNotIn("low", body)
+            # But Chinese equivalents should appear
+            self.assertIn("审查结论", body)
+            self.assertIn("审查对象", body)
+            self.assertIn("总体结论", body)
+            self.assertIn("总体风险", body)
+            self.assertIn("文档读取信息", body)
+            self.assertIn("低", body)
+            self.assertIn("是", body)
+            self.assertIn("否", body)
+
+
+    # ---- CSS rendering tests ----
+
+    def test_css_no_double_braces(self):
+        """Generated HTML must not contain double-brace CSS."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            # CSS braces must NOT be doubled in output
+            self.assertNotIn("body {{", html_text)
+            self.assertNotIn("table {{", html_text)
+            self.assertNotIn("th, td {{", html_text)
+
+    def test_css_contains_valid_table_styles(self):
+        """CSS must contain valid table styling."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("border-collapse: collapse", html_text)
+            self.assertIn("border: 1px solid", html_text)
+            self.assertIn(".summary-card {", html_text)
+            self.assertIn(".issue-card {", html_text)
+
+    def test_html_has_multiple_tables(self):
+        """HTML must contain at least 3 tables."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [
+                            {"type": "title_format", "severity": "medium", "evidence_exact_quote": "test", "spec_basis": "spec", "suggestion": "fix"}
+                        ],
+                        "manual_layout_checks": [
+                            {"item": "test", "reason": "test", "check_method": "test", "risk_level": "low"}
+                        ],
+                        "rejected_or_unverified_claims": [
+                            {"claim": "test", "rejected_reason": "test", "reject_category": "debug_only"}
+                        ],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            table_count = html_text.count("<table")
+            self.assertGreaterEqual(table_count, 3, f"Expected at least 3 tables, got {table_count}")
+
+    def test_html_has_card_classes(self):
+        """HTML must use card CSS classes."""
+        import tempfile
+        module = self.load_checker_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "llm.html"
+            module.write_llm_review_separate_html(
+                {
+                    "provider": "dashscope",
+                    "model": "qwen-long",
+                    "actual_review_model": "qwen-long",
+                    "review": {
+                        "basis": {
+                            "review_mode": "qwen_long_fileid_docx",
+                            "document_upload_status": "ok",
+                            "fallback_used": False,
+                        },
+                        "text_verified_issues": [
+                            {"type": "title_format", "severity": "medium", "evidence_exact_quote": "test", "spec_basis": "spec", "suggestion": "fix"}
+                        ],
+                        "manual_layout_checks": [],
+                        "rejected_or_unverified_claims": [],
+                    },
+                },
+                html_path,
+            )
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn('class="summary-card"', html_text)
+            self.assertIn('class="issue-card"', html_text)
+

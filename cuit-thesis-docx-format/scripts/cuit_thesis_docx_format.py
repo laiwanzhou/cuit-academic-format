@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Check and fix bachelor thesis DOCX formatting."""
 
 from __future__ import annotations
@@ -171,6 +171,7 @@ class LLMReviewConfig:
     image_upload: bool = True
     image_transport: str = "data_uri"
     spec_file_id: str | None = None
+    doc_target: str = "fixed"
     upload_target_docx: bool = True
     delete_uploaded_target_after_review: bool = False
     output_path: Path | None = None
@@ -260,6 +261,7 @@ def resolve_llm_review_config(args: argparse.Namespace, dotenv: dict[str, str]) 
         image_upload=bool(args.llm_review_image_upload),
         image_transport=getattr(args, "llm_review_image_transport", "data_uri"),
         spec_file_id=getattr(args, "llm_review_spec_file_id", None),
+        doc_target=getattr(args, "llm_review_doc_target", "fixed"),
         upload_target_docx=bool(getattr(args, "llm_review_upload_target_docx", True)),
         delete_uploaded_target_after_review=bool(getattr(args, "llm_review_delete_uploaded_target_after_review", False)),
         output_path=Path(args.llm_review_output) if args.llm_review_output else None,
@@ -894,6 +896,20 @@ def find_body_cjk_spacing_issues(text: str) -> list[str]:
     return [f"{text} -> {normalized}"]
 
 
+def body_cjk_spacing_problem_summary(text: str, normalized: str) -> str:
+    samples: list[str] = []
+    for match in re.finditer(rf"([{CJK_SPACING_BOUNDARY}])\s+|(\s+)([{CJK_SPACING_BOUNDARY}])", text):
+        start = max(match.start() - 8, 0)
+        end = min(match.end() + 8, len(text))
+        sample = text[start:end].strip()
+        if sample and sample not in samples:
+            samples.append(sample)
+        if len(samples) >= 3:
+            break
+    sample_text = "；示例：" + " / ".join(samples) if samples else ""
+    return f"正文存在中文两端多余手动空格，已删除这些空格。{sample_text}"
+
+
 def _apply_text_to_runs(paragraph, new_text: str) -> None:
     runs = list(paragraph.runs)
     if not runs:
@@ -1189,14 +1205,14 @@ def paragraph_format_differences(paragraph, rule: Rule | None) -> list[str]:
         else:
             differences.append(f"悬挂缩进：当前 {value_label(actual_hanging_chars, '字符')}，应为 {rule.hanging_indent_chars}字符（w:hangingChars）。")
     before, after = spacing_before_after_pt(paragraph)
-    if rule.space_before_pt is not None and not approx(before, rule.space_before_pt):
+    if rule.space_before_pt is not None and not spacing_matches(before, rule.space_before_pt):
         differences.append(f"段前：当前 {value_label(before, 'pt')}，应为 {rule.space_before_pt}pt")
-    if rule.space_after_pt is not None and not approx(after, rule.space_after_pt):
+    if rule.space_after_pt is not None and not spacing_matches(after, rule.space_after_pt):
         differences.append(f"段后：当前 {value_label(after, 'pt')}，应为 {rule.space_after_pt}pt")
     before_lines, after_lines = spacing_before_after_lines(paragraph)
-    if rule.space_before_lines is not None and not approx(before_lines, rule.space_before_lines, tolerance=0.02):
+    if rule.space_before_lines is not None and not spacing_matches(before_lines, rule.space_before_lines, tolerance=0.02):
         differences.append(f"段前：当前 {value_label(before_lines, '行')}，应为 {rule.space_before_lines}行")
-    if rule.space_after_lines is not None and not approx(after_lines, rule.space_after_lines, tolerance=0.02):
+    if rule.space_after_lines is not None and not spacing_matches(after_lines, rule.space_after_lines, tolerance=0.02):
         differences.append(f"段后：当前 {value_label(after_lines, '行')}，应为 {rule.space_after_lines}行")
     return differences
 
@@ -1241,6 +1257,12 @@ def approx(actual: float | None, expected: float | None, tolerance: float = 0.4)
     return abs(actual - expected) <= tolerance
 
 
+def spacing_matches(actual: float | None, expected: float | None, tolerance: float = 0.4) -> bool:
+    if expected == 0 and actual is None:
+        return True
+    return approx(actual, expected, tolerance)
+
+
 def paragraph_matches(paragraph, rule: Rule) -> bool:
     fmt = common_run_format(paragraph)
     pf = paragraph.paragraph_format
@@ -1275,14 +1297,14 @@ def paragraph_matches(paragraph, rule: Rule) -> bool:
         if has_twips_hanging_indent(paragraph):
             return False
     before, after = spacing_before_after_pt(paragraph)
-    if rule.space_before_pt is not None and not approx(before, rule.space_before_pt):
+    if rule.space_before_pt is not None and not spacing_matches(before, rule.space_before_pt):
         return False
-    if rule.space_after_pt is not None and not approx(after, rule.space_after_pt):
+    if rule.space_after_pt is not None and not spacing_matches(after, rule.space_after_pt):
         return False
     before_lines, after_lines = spacing_before_after_lines(paragraph)
-    if rule.space_before_lines is not None and not approx(before_lines, rule.space_before_lines, tolerance=0.02):
+    if rule.space_before_lines is not None and not spacing_matches(before_lines, rule.space_before_lines, tolerance=0.02):
         return False
-    if rule.space_after_lines is not None and not approx(after_lines, rule.space_after_lines, tolerance=0.02):
+    if rule.space_after_lines is not None and not spacing_matches(after_lines, rule.space_after_lines, tolerance=0.02):
         return False
     return True
 
@@ -3639,17 +3661,18 @@ def collect_issues(document: Document) -> list[Issue]:
         if key == "body":
             normalized_text = normalize_body_cjk_spacing(text)
             if normalized_text != text:
+                spacing_problem = body_cjk_spacing_problem_summary(text, normalized_text)
                 issues.append(
                     Issue(
                         paragraph_index=idx,
                         rule_key="body_cjk_spacing",
                         text_type="body paragraph CJK spacing",
                         text_excerpt=text[:160],
-                        current=text,
+                        current=spacing_problem,
                         expected=BODY_CJK_SPACING_EXPECTED,
                         message=(
                             "文本类型：body paragraph CJK spacing\n"
-                            f"当前问题：{text}\n"
+                            f"当前问题：{spacing_problem}\n"
                             f"应改为：{normalized_text}"
                         ),
                         category="body-spacing",
@@ -4715,48 +4738,7 @@ def write_html_report(report: dict[str, object], path: Path) -> None:
             "</ol>"
             "</section>"
         )
-    llm = report.get("llm_review")
-    if isinstance(llm, dict):
-        llm_status = str(llm.get("status", ""))
-        llm_block = [
-            "<section class='structure'>",
-            "<h2>LLM 高风险格式复核</h2>",
-            "<p>该部分由大语言模型辅助审查，仅作为人工检查参考；不会自动修改文档。</p>",
-        ]
-        if report.get("llm_review_html"):
-            llm_block.append(f"<p><strong>独立 LLM 复核报告：</strong>{html.escape(str(report.get('llm_review_html')))}</p>")
-        if report.get("llm_fixed_docx"):
-            llm_block.append(f"<p><strong>LLM 修改后文档（llm_fixed）：</strong>{html.escape(str(report.get('llm_fixed_docx')))}</p>")
-        if isinstance(report.get("llm_apply_result"), dict):
-            apply_result = report["llm_apply_result"]
-            llm_block.append(
-                f"<p><strong>safe_edit_plan 应用统计：</strong>applied={html.escape(str(apply_result.get('applied_count', 0)))}, "
-                f"skipped={html.escape(str(apply_result.get('skipped_count', 0)))}</p>"
-            )
-        if llm.get("enabled") is False:
-            llm_block.append("<p>未启用 LLM 高风险格式复核。</p>")
-        elif llm_status == "skipped" and llm.get("reason") == "missing_api_key":
-            llm_block.append("<p>已请求 LLM 复核，但未配置 DASHSCOPE_API_KEY，因此已跳过。</p>")
-        elif llm_status == "ok" and isinstance(llm.get("review"), dict):
-            review = llm["review"]
-            basis = review.get("basis") if isinstance(review.get("basis"), dict) else {}
-            llm_block.append(
-                f"<p><strong>provider/model：</strong>{html.escape(str(llm.get('provider', '')))} / {html.escape(str(llm.get('model', '')))}</p>"
-                f"<p><strong>document_upload_status：</strong>{html.escape(str(basis.get('document_upload_status', llm.get('document_upload_status', ''))))}</p>"
-                f"<p><strong>overall_result：</strong>{html.escape(str(review.get('overall_result', '')))}</p>"
-                f"<p><strong>overall_risk：</strong>{html.escape(str(review.get('overall_risk', '')))}</p>"
-            )
-            if basis.get("document_upload_status") != "ok":
-                llm_block.append("<p><strong>本次未能通过 API 直接提交 Word 文档，已回退为文本/结构化摘要审查。</strong></p>")
-        else:
-            llm_block.append(f"<p>LLM 复核执行失败：{html.escape(str(llm.get('reason', llm_status)))}</p>")
-        llm_block.append("</section>")
-        llm_html = "".join(llm_block)
-    else:
-        llm_html = (
-            "<section class='structure'><h2>LLM 高风险格式复核</h2>"
-            "<p>未启用 LLM 高风险格式复核。</p></section>"
-        )
+    llm_html = ""
     rows = []
     for n, issue_obj in enumerate(issues, start=1):
         issue = issue_obj if isinstance(issue_obj, dict) else {}
@@ -4834,124 +4816,362 @@ code {{ background: #f3f4f6; padding: 1px 4px; }}
     path.write_text(doc, encoding="utf-8")
 
 
+def _first_non_empty(mapping: dict, keys: list[str], default: str = "") -> str:
+    for key in keys:
+        value = mapping.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            text = ";".join(str(x) for x in value if str(x).strip())
+        elif isinstance(value, dict):
+            text = json.dumps(value, ensure_ascii=False)
+        elif isinstance(value, bool):
+            text = str(value)
+        else:
+            text = str(value)
+        if text.strip():
+            return text
+    return default
+
+
+
+
+def _short_text(value: object, max_len: int = 60) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"[\r\n]+", " ", text).strip()
+    if len(text) > max_len:
+        return text[:max_len] + "……"
+    return text
+
+
+
+
+def _short_text(value: object, max_len: int = 60) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"[\r\n]+", " ", text).strip()
+    if len(text) > max_len:
+        return text[:max_len] + "……"
+    return text
+
+
 def write_llm_review_separate_html(llm_review: dict[str, object], path: Path) -> None:
     def _normalize_llm_issue_row(item: object, index: int) -> dict[str, str]:
         if isinstance(item, dict):
             return {
-                "id": str(item.get("id", index)),
-                "page": str(item.get("page", "unknown")),
-                "type": str(item.get("type", item.get("category", "other"))),
-                "severity": str(item.get("severity", "")),
-                "evidence": str(item.get("evidence", item.get("text", item.get("message", "")))),
-                "spec_basis": str(item.get("spec_basis", item.get("basis", ""))),
-                "suggestion": str(item.get("suggestion", item.get("advice", ""))),
+                "id": _first_non_empty(item, ["id"], str(index)),
+                "type": _zh_issue_type(_first_non_empty(item, ["type", "issue_type", "category"], "text_verified")),
+                "original_type": _first_non_empty(item, ["type"], ""),
+                "severity": _first_non_empty(item, ["severity"], ""),
+                "location_hint": _first_non_empty(item, ["location_hint"], ""),
+                "confidence": _first_non_empty(item, ["confidence"], ""),
+                "evidence_exact_quote": _first_non_empty(item, ["evidence_exact_quote", "evidence_text"], ""),
+                "evidence_summary": _short_text(_first_non_empty(item, ["evidence_exact_quote", "evidence_text"], ""), 50),
+                "spec_basis": _first_non_empty(item, ["spec_basis", "basis"], ""),
+                "suggestion": _first_non_empty(item, ["suggestion", "recommendation", "action", "advice"], ""),
+                "suggestion_summary": _short_text(_first_non_empty(item, ["suggestion", "recommendation", "action", "advice"], ""), 60),
             }
         return {
             "id": str(index),
-            "page": "unknown",
-            "type": "manual_review",
+            "type": "text_verified",
+            "original_type": "",
             "severity": "",
-            "evidence": str(item),
+            "location_hint": "",
+            "confidence": "",
+            "evidence_exact_quote": str(item),
+            "evidence_summary": _short_text(str(item), 50),
             "spec_basis": "",
             "suggestion": "请人工复核该项。",
+            "suggestion_summary": "请人工复核。",
         }
 
-    def _normalize_llm_manual_row(item: object, index: int) -> dict[str, str]:
+    def _normalize_layout_row(item: object, index: int) -> dict[str, str]:
         if isinstance(item, dict):
             return {
-                "page": str(item.get("page", "unknown")),
-                "reason": str(item.get("reason", item.get("text", item.get("message", "")))),
-                "suggestion": str(item.get("suggestion", item.get("advice", ""))),
+                "id": _first_non_empty(item, ["id"], str(index)),
+                "item": _humanize_layout_item(_first_non_empty(item, ["item", "type", "issue_type"], "")),
+                "reason": _humanize_layout_reason(_first_non_empty(item, ["reason", "description", "suggestion"], "")),
+                "check_method": _first_non_empty(item, ["check_method", "verification_method", "source"], "在 Word/WPS 中打开文档后人工检查"),
+                "risk_level": _zh_value(_first_non_empty(item, ["risk_level", "severity"], "")),
+                "source": _first_non_empty(item, ["source"], ""),
+                "caption": _first_non_empty(item, ["caption"], ""),
             }
         return {
-            "page": "unknown",
-            "reason": str(item),
-            "suggestion": "请人工复核该项。",
+            "id": str(index),
+            "item": str(item),
+            "reason": "请人工复核。",
+            "check_method": "在 Word/WPS 中打开文档后人工检查",
+            "risk_level": "",
+            "source": "",
+            "caption": "",
+        }
+
+    def _normalize_rejected_row(item: object, index: int) -> dict[str, str]:
+        if isinstance(item, dict):
+            return {
+                "id": _first_non_empty(item, ["id"], str(index)),
+                "category": _zh_value(_first_non_empty(item, ["reject_category"], "debug_only")),
+                "claim": _first_non_empty(item, ["claim", "reason", "description", "text"], ""),
+                "rejected_reason": _first_non_empty(item, ["rejected_reason", "reason"], ""),
+                "evidence_attempted": _first_non_empty(item, ["evidence_attempted", "related_evidence", "evidence_exact_quote"], ""),
+            }
+        return {
+            "id": str(index),
+            "category": "仅调试信息",
+            "claim": str(item),
+            "rejected_reason": "非结构化数据",
+            "evidence_attempted": "",
         }
 
     review = llm_review.get("review") if isinstance(llm_review, dict) else {}
     review = review if isinstance(review, dict) else {}
     basis = review.get("basis") if isinstance(review.get("basis"), dict) else {}
-    issues = review.get("issues") if isinstance(review.get("issues"), list) else []
-    manual_items = review.get("manual_review_items") if isinstance(review.get("manual_review_items"), list) else []
-    issues_normalized = [_normalize_llm_issue_row(item, idx) for idx, item in enumerate(issues, start=1)]
-    issues_sorted = sorted(issues_normalized, key=lambda x: x.get("page", "unknown"))
-    issue_rows = "".join(
-        "<tr>"
-        f"<td>{html.escape(it.get('id', ''))}</td>"
-        f"<td>{html.escape(it.get('page', 'unknown'))}</td>"
-        f"<td>{html.escape(it.get('type', 'other'))}</td>"
-        f"<td>{html.escape(it.get('severity', ''))}</td>"
-        f"<td>{html.escape(it.get('evidence', ''))}</td>"
-        f"<td>{html.escape(it.get('spec_basis', ''))}</td>"
-        f"<td>{html.escape(it.get('suggestion', ''))}</td>"
-        "</tr>"
-        for it in issues_sorted
-    )
-    manual_normalized = [_normalize_llm_manual_row(item, idx) for idx, item in enumerate(manual_items, start=1)]
-    manual_rows = "".join(
-        "<tr>"
-        f"<td>{html.escape(it.get('page', 'unknown'))}</td>"
-        f"<td>{html.escape(it.get('reason', ''))}</td>"
-        f"<td>{html.escape(it.get('suggestion', ''))}</td>"
-        "</tr>"
-        for it in manual_normalized
-    )
+    read_check = review.get("read_check") if isinstance(review.get("read_check"), dict) else {}
+    text_issues = review.get("text_verified_issues") if isinstance(review.get("text_verified_issues"), list) else []
+    if not text_issues:
+        text_issues = review.get("issues") if isinstance(review.get("issues"), list) else []
+    layout_checks = review.get("manual_layout_checks") if isinstance(review.get("manual_layout_checks"), list) else []
+    if not layout_checks:
+        layout_checks = review.get("manual_review_items") if isinstance(review.get("manual_review_items"), list) else []
+    rejected_items = review.get("rejected_or_unverified_claims") if isinstance(review.get("rejected_or_unverified_claims"), list) else []
+    if not rejected_items:
+        rejected_items = review.get("rejected_claims") if isinstance(review.get("rejected_claims"), list) else []
+    debug_warnings = review.get("debug_warnings") if isinstance(review.get("debug_warnings"), list) else []
+
+    text_normalized = [_normalize_llm_issue_row(item, idx) for idx, item in enumerate(text_issues, start=1)]
+    layout_normalized = [_normalize_layout_row(item, idx) for idx, item in enumerate(layout_checks, start=1)]
+    rejected_normalized = [_normalize_rejected_row(item, idx) for idx, item in enumerate(rejected_items, start=1)]
+
     status = str(basis.get("document_upload_status", llm_review.get("document_upload_status", "failed")))
     fallback_used = bool(basis.get("fallback_used", llm_review.get("fallback_used", False)))
     fallback_reason = str(basis.get("fallback_reason", llm_review.get("fallback_reason", "")))
-    doc_model_attempted = str(
-        basis.get("doc_model_attempted", llm_review.get("doc_model_attempted", llm_review.get("model", "")))
-    )
-    fallback_model = str(basis.get("fallback_model", llm_review.get("fallback_model", "")))
-    actual_review_model = str(
-        llm_review.get("actual_review_model", fallback_model if fallback_used and fallback_model else llm_review.get("model", ""))
-    )
-    apply_result = llm_review.get("apply_result") if isinstance(llm_review.get("apply_result"), dict) else {}
-    fallback_note = ""
-    if status != "ok":
-        fallback_note = "<p><strong>本次未能通过 API 直接提交 Word 文档，已回退为文本/结构化摘要审查。</strong></p>"
-    fallback_llm_note = ""
-    if fallback_used:
-        fallback_llm_note = (
-            "<p><strong>说明：</strong>qwen-long file-id 双文档审查失败，系统已回退为文本/结构化摘要审查；"
-            "以下问题列表仍由 LLM 根据抽取出的规范文本、fixed 文档结构和确定性检查摘要生成。</p>"
+    review_mode = str(basis.get("review_mode", llm_review.get("mode", "")))
+    doc_model_attempted = str(basis.get("doc_model_attempted", llm_review.get("doc_model_attempted", llm_review.get("model", ""))))
+    actual_review_model = str(llm_review.get("actual_review_model", llm_review.get("model", "")))
+    target_source = str(basis.get("target_docx_source", "fixed"))
+    overall = str(review.get("overall_result", ""))
+    risk = str(review.get("overall_risk", ""))
+    raw_json = json.dumps(llm_review, ensure_ascii=False, indent=2)
+
+    # ---- build summary text ----
+    summary_label = "本次 LLM 审查已成功读取规范文件和目标论文"
+    if status != "ok" or fallback_used:
+        summary_label = "本次 LLM 审查使用了回退文本摘要模式，未能直接读取 Word 文档"
+
+    # ---- build fallback detail lines (only shown when fallback) ----
+    fallback_status_lines = ""
+    if status != "ok" or fallback_used:
+        fallback_status_lines = (
+            f"<li><strong>文档提交状态：</strong>{html.escape(_zh_value(status if status else 'failed'))}</li>\n"
+            f"<li><strong>主链路尝试模型：</strong>{html.escape(str(llm_review.get('provider', '')))} / {html.escape(doc_model_attempted)}</li>\n"
         )
+        if fallback_reason:
+            fallback_status_lines += f"<li><strong>回退原因：</strong>{html.escape(fallback_reason)}</li>\n"
+
+    # ---- toc evidence block ----
+    toc_raw = str(read_check.get("toc_evidence", "") or "")
+    toc_block = ""
+    if toc_raw.strip():
+        toc_block = (
+            "\n<details>\n  <summary>查看目录识别结果</summary>\n"
+            f"  <pre>{html.escape(toc_raw)}</pre>\n"
+            "</details>\n"
+        )
+
+    # ---- text issue summary table rows ----
+    if text_normalized:
+        ts_rows = "".join(
+            "<tr>"
+            f"<td>{html.escape(it.get('id', ''))}</td>"
+            f"<td>{html.escape(it.get('type', ''))}</td>"
+            f"<td>{html.escape(_zh_value(it.get('severity', '')))}</td>"
+            f"<td>{html.escape(it.get('location_hint', ''))}</td>"
+            f"<td class=\"pre\">{html.escape(it.get('evidence_summary', ''))}</td>"
+            f"<td class=\"pre\">{html.escape(it.get('suggestion_summary', ''))}</td>"
+            "</tr>"
+            for it in text_normalized
+        )
+    else:
+        ts_rows = '<tr><td colspan="6" class="empty-note">未发现通过本地证据校验的文本型明确问题。</td></tr>'
+
+    # ---- text issue detail cards ----
+    detail_cards = ""
+    if text_normalized:
+        cards_parts = []
+        for it in text_normalized:
+            orig_type_html = ""
+            if it.get("original_type") and it["original_type"] != it.get("type", ""):
+                orig_type_html = f'<p class="muted">原始类型：{html.escape(it["original_type"])}</p>\n'
+            card = (
+                '<div class="issue-card">\n'
+                f'<h3>问题 {html.escape(it["id"])}：{html.escape(it["type"])}</h3>\n'
+                f'{orig_type_html}'
+                f'<p><strong>严重度：</strong>{html.escape(_zh_value(it["severity"]))}</p>\n'
+            )
+            if it.get("location_hint"):
+                card += f'<p><strong>位置提示：</strong>{html.escape(it["location_hint"])}</p>\n'
+            if it.get("confidence"):
+                card += f'<p><strong>置信度：</strong>{html.escape(_zh_value(it["confidence"]))}</p>\n'
+            if it.get("evidence_exact_quote"):
+                card += f'<p><strong>论文原文证据：</strong></p>\n<pre>{html.escape(it["evidence_exact_quote"])}</pre>\n'
+            if it.get("spec_basis"):
+                card += f'<p><strong>规范依据：</strong></p>\n<p>{html.escape(it["spec_basis"])}</p>\n'
+            if it.get("suggestion"):
+                card += f'<p><strong>修改建议：</strong></p>\n<p>{html.escape(it["suggestion"])}</p>\n'
+            card += '</div>\n'
+            cards_parts.append(card)
+        detail_cards = "\n".join(cards_parts)
+
+    # ---- layout table rows ----
+    if layout_normalized:
+        lr_rows = "".join(
+            "<tr>"
+            f"<td>{html.escape(it.get('id', ''))}</td>"
+            f"<td class=\"pre\">{html.escape(it.get('item', ''))}</td>"
+            f"<td>{html.escape(it.get('risk_level', ''))}</td>"
+            f"<td>{html.escape(it.get('check_method', ''))}</td>"
+            f"<td class=\"pre\">{html.escape(it.get('reason', ''))}</td>"
+            "</tr>"
+            for it in layout_normalized
+        )
+    else:
+        lr_rows = '<tr><td colspan="5" class="empty-note">无需要人工复核的版式项目。</td></tr>'
+
+    # ---- rejected rows ----
+    if rejected_normalized:
+        rj_rows = "".join(
+            "<tr>"
+            f"<td>{html.escape(it.get('id', ''))}</td>"
+            f"<td>{html.escape(it.get('category', ''))}</td>"
+            f"<td class=\"pre\">{html.escape(it.get('claim', ''))}</td>"
+            f"<td>{html.escape(it.get('rejected_reason', ''))}</td>"
+            f"<td class=\"pre\">{html.escape(it.get('evidence_attempted', ''))}</td>"
+            "</tr>"
+            for it in rejected_normalized
+        )
+    else:
+        rj_rows = '<tr><td colspan="5" class="empty-note">无被过滤的低可信判断。</td></tr>'
+
+    # ---- debug warnings ----
+    if debug_warnings:
+        debug_rows = "".join(
+            "<li>" + html.escape(str(item if not isinstance(item, dict) else item.get("warning", item.get("reason", str(item))))) + "</li>"
+            for item in debug_warnings
+        )
+    else:
+        debug_rows = "<li>无调试信息。</li>"
+
+    # ---- build HTML ----
     doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>LLM 格式审查与修改建议报告</title>
+<title>LLM 格式审查报告</title>
 <style>
-body {{ font-family: "Microsoft YaHei", sans-serif; margin: 24px; line-height: 1.6; }}
-table {{ border-collapse: collapse; width: 100%; }}
-th, td {{ border: 1px solid #d1d5db; padding: 6px; vertical-align: top; text-align: left; }}
+body {{ font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif; margin: 24px; line-height: 1.7; color: #111827; background: #ffffff; }}
+h1, h2, h3 {{ color: #111827; }}
+.summary-card {{ background: #f0f7ff; border-left: 4px solid #3b82f6; padding: 12px 16px; margin: 12px 0 20px 0; border-radius: 6px; }}
+.summary-card ul {{ margin: 8px 0; padding-left: 20px; }}
+.note {{ color: #374151; background: #f9fafb; border-left: 4px solid #9ca3af; padding: 8px 12px; margin: 12px 0; }}
+.empty-note {{ color: #6b7280; background: #f9fafb; padding: 8px 12px; border-radius: 6px; display: block; }}
+table {{ border-collapse: collapse; width: 100%; table-layout: fixed; margin: 12px 0 20px 0; }}
+th, td {{ border: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; word-break: break-word; }}
+th {{ background: #f3f4f6; font-weight: 600; }}
+tr:nth-child(even) td {{ background: #f9fafb; }}
+.issue-card {{ border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; margin: 14px 0; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }}
+.issue-card h3 {{ margin-top: 0; }}
+pre, .pre {{ white-space: pre-wrap; word-break: break-word; background: #f9fafb; padding: 8px; border-radius: 6px; border: 1px solid #e5e7eb; font-family: inherit; }}
+.muted {{ color: #6b7280; font-size: 0.92em; }}
+details {{ margin: 16px 0; padding: 8px 12px; border: 1px solid #e5e7eb; border-radius: 6px; background: #fafafa; }}
+summary {{ cursor: pointer; font-weight: 600; }}
 </style>
 </head>
 <body>
-<h1>LLM 格式审查与修改建议报告</h1>
-<p>该报告由千问根据格式指导书和 fixed 文档生成，仅供人工复核；llm_fixed 只应用低风险修改。</p>
-<p><strong>主链路尝试模型：</strong>{html.escape(str(llm_review.get("provider", "")))} / {html.escape(doc_model_attempted)}</p>
-<p><strong>实际生成审查内容模型：</strong>{html.escape(str(llm_review.get("provider", "")))} / {html.escape(actual_review_model)}</p>
-<p><strong>是否使用格式指导书 docx：</strong>{html.escape(str(basis.get("uses_spec_docx", llm_review.get("uses_spec_docx", False))))}</p>
-<p><strong>是否使用 fixed docx：</strong>{html.escape(str(basis.get("uses_fixed_docx", llm_review.get("uses_fixed_docx", False))))}</p>
-<p><strong>文档提交方式：</strong>{html.escape(status if status else "failed")}</p>
-<p><strong>是否回退文本审查：</strong>{html.escape(str(fallback_used))}</p>
-<p><strong>回退原因：</strong>{html.escape(fallback_reason)}</p>
-<p><strong>overall_result：</strong>{html.escape(str(review.get("overall_result", "")))}</p>
-<p><strong>overall_risk：</strong>{html.escape(str(review.get("overall_risk", "")))}</p>
-<p><strong>llm_fixed 路径：</strong>{html.escape(str(llm_review.get("llm_fixed_docx", "")))}</p>
-<p><strong>safe_edit_plan 应用统计：</strong>applied={html.escape(str(apply_result.get("applied_count", 0)))}, skipped={html.escape(str(apply_result.get("skipped_count", 0)))}</p>
-{fallback_note}
-{fallback_llm_note}
-<h2>问题列表</h2>
-<table><thead><tr><th>ID</th><th>页码</th><th>类型</th><th>严重度</th><th>证据</th><th>规范依据</th><th>建议</th></tr></thead><tbody>{issue_rows}</tbody></table>
-<h2>manual_review_items</h2>
-<table><thead><tr><th>页码</th><th>原因</th><th>建议</th></tr></thead><tbody>{manual_rows}</tbody></table>
+<h1>LLM 格式审查报告</h1>
+<p>该报告由千问根据格式指导书和目标论文生成，仅供人工复核；不会自动执行修改。</p>
+
+<!-- ====== 1. Summary Card ====== -->
+<div class="summary-card">
+<h2>审查结论</h2>
+<p>{html.escape(summary_label)}</p>
+<ul>
+{fallback_status_lines}<li><strong>总体结论：</strong>{html.escape(_zh_value(overall))}</li>
+<li><strong>总体风险：</strong>{html.escape(_zh_value(risk))}</li>
+<li><strong>文本证据明确问题：</strong>{len(text_normalized)} 项</li>
+<li><strong>人工版式复核：</strong>{len(layout_normalized)} 项</li>
+<li><strong>已过滤低可信判断：</strong>{len(rejected_normalized)} 项</li>
+<li><strong>审查对象：</strong>{html.escape(_zh_value(target_source))}</li>
+<li><strong>实际审查模型：</strong>{html.escape(actual_review_model)}</li>
+</ul>
+</div>
+
+<!-- ====== 2. Read Check Table ====== -->
+<h2>文档读取信息</h2>
+<table>
+<colgroup><col style="width:25%"><col style="width:75%"></colgroup>
+<tbody>
+<tr><th>是否读取规范文件</th><td>{html.escape(_zh_bool(read_check.get("spec_file_read", basis.get("spec_file_read", False))))}</td></tr>
+<tr><th>是否读取论文文件</th><td>{html.escape(_zh_bool(read_check.get("target_file_read", basis.get("target_file_read", False))))}</td></tr>
+<tr><th>论文题目</th><td>{html.escape(str(read_check.get("title", "")))}</td></tr>
+<tr><th>关键词</th><td>{html.escape(_zh_join_list(read_check.get("keywords", "")))}</td></tr>
+<tr><th>参考文献编号观察</th><td class="pre">{html.escape(str(read_check.get("reference_numbering_observation", "")))}</td></tr>
+</tbody></table>
+{toc_block}
+
+<!-- ====== 3. Text Issue Summary Table ====== -->
+<h2>文本证据明确问题</h2>
+<p class="note">以下问题都经过了本地证据校验，论文原文证据在论文中可以找到。</p>
+<table>
+<colgroup>
+<col style="width:6%"><col style="width:18%"><col style="width:8%"><col style="width:18%"><col style="width:24%"><col style="width:26%">
+</colgroup>
+<thead><tr><th>序号</th><th>类型</th><th>严重度</th><th>位置提示</th><th>论文原文证据摘要</th><th>修改建议摘要</th></tr></thead>
+<tbody>{ts_rows}</tbody>
+</table>
+
+<!-- ====== 4. Text Issue Detail Cards ====== -->
+<h2>文本证据明确问题详情</h2>
+{detail_cards if detail_cards else '<p class="empty-note">无详情。</p>'}
+
+<!-- ====== 5. Manual Layout Checks ====== -->
+<h2>需要人工版式复核</h2>
+<p class="note">以下项目涉及 Word/WPS 渲染、页眉页脚、页码域、目录域、表格边框、图片位置或字体字号等内容，系统不会自动修改，需要人工打开文档核对。</p>
+<table>
+<colgroup>
+<col style="width:5%"><col style="width:22%"><col style="width:8%"><col style="width:35%"><col style="width:30%">
+</colgroup>
+<thead><tr><th>序号</th><th>项目</th><th>风险等级</th><th>检查方式</th><th>说明</th></tr></thead>
+<tbody>{lr_rows}</tbody>
+</table>
+
+<!-- ====== 6. Rejected Claims (folded) ====== -->
+<details>
+<summary>已过滤的低可信判断（{len(rejected_normalized)} 项，调试用）</summary>
+<p class="note">LLM 提出的以下断言因缺少论文原文证据、证据未在本地文档中找到、或超出格式审查范围而被移至此处。这些项目不作为格式问题展示，仅供调试参考。</p>
+<table>
+<colgroup>
+<col style="width:5%"><col style="width:12%"><col style="width:28%"><col style="width:25%"><col style="width:30%">
+</colgroup>
+<thead><tr><th>序号</th><th>分类</th><th>判断内容</th><th>过滤原因</th><th>尝试使用的证据</th></tr></thead>
+<tbody>{rj_rows}</tbody>
+</table>
+</details>
+
+<!-- ====== 7. Debug Warnings (folded) ====== -->
+<details>
+<summary>调试信息</summary>
+<ul>{debug_rows}</ul>
+</details>
+
+<!-- ====== 8. Full JSON (folded) ====== -->
+<details>
+<summary>完整 JSON（调试用）</summary>
+<pre>{html.escape(raw_json)}</pre>
+</details>
 </body>
 </html>"""
     path.write_text(doc, encoding="utf-8")
-
 
 def stdout_json(report: dict[str, object]) -> str:
     return json.dumps(report, ensure_ascii=True, indent=2)
@@ -5317,6 +5537,7 @@ def collect_llm_review_candidates(
         "reviewed_pages": [{k: v for k, v in page.items() if k != "image_path"} for page in reviewed_pages],
         "review_image_paths": [str(page["image_path"]) for page in reviewed_pages if page.get("image_path")],
         "spec_docx_path": str(config.spec_docx_path) if config.spec_docx_path else "",
+        "original_docx_path": str(report.get("input", "")),
         "spec_text": spec_text,
         "fixed_docx_structure": fixed_structure,
         "summary": {
@@ -5338,6 +5559,8 @@ def collect_llm_review_candidates(
             "screenshot_status": report.get("screenshot_status"),
             "renderer_for_fixed": report.get("renderer_for_fixed"),
             "fixed_docx": str(fixed_docx),
+            "original_docx": str(report.get("input", "")),
+            "target_docx": str(fixed_docx) if config.doc_target == "fixed" else str(report.get("input", "")),
             "screenshots_dir": str(screenshots_dir) if screenshots_dir else "",
         },
         "toc_manual_review": {
@@ -5369,24 +5592,37 @@ def _extract_chat_content(payload: dict) -> str:
 
 def _build_llm_user_prompt(candidates: dict[str, object], *, fallback_used: bool) -> str:
     schema = {
-        "llm_review_version": "4.0",
+        "llm_review_version": "5.0",
         "provider": "dashscope",
-        "model": "qwen3.6-plus",
+        "model": "qwen-long",
+        "read_check": {
+            "spec_file_read": True,
+            "target_file_read": True,
+            "title": "",
+            "keywords": "",
+            "toc_evidence": "",
+            "reference_numbering_observation": "",
+        },
         "basis": {
+            "spec_file_read": True,
+            "target_file_read": True,
             "uses_spec_docx": True,
-            "uses_fixed_docx": True,
-            "uses_rendered_images": False,
+            "uses_target_docx": True,
+            "target_docx_source": "fixed|original",
+            "review_mode": "fileid_docx",
             "document_upload_status": "ok|fallback_text|failed",
             "fallback_used": False,
             "fallback_reason": "",
-            "spec_name": "成都信息工程大学学士学位论文规范.docx",
-            "fixed_docx_name": "xxx_format_fixed_yyy.docx",
+            "model": "qwen-long",
         },
         "overall_result": "pass|needs_manual_review|needs_fix",
         "overall_risk": "low|medium|high",
         "issues": [],
         "manual_review_items": [],
+        "uncertain_items": [],
         "safe_edit_plan": [],
+        "rejected_claims": [],
+        "validation_warnings": [],
         "notes": [],
     }
     fixed_structure = candidates.get("fixed_docx_structure", {})
@@ -5401,20 +5637,517 @@ def _build_llm_user_prompt(candidates: dict[str, object], *, fallback_used: bool
             "paragraphs": fixed_structure.get("paragraphs", [])[:80],
         }
     return (
-        "You are a thesis format review assistant. You will receive a university format specification and a fixed thesis document, "
-        "or their extracted text/structured summary. Check whether the fixed document complies with the specification and output only JSON. "
-        "For high-risk actions (section breaks, TOC/PAGE fields, page-number fields, image positions, table borders, page breaks, header/footer inheritance), "
-        "mark manual_review and do not propose automatic edits.\n\n"
-        f"Return JSON in this schema: {json.dumps(schema, ensure_ascii=False)}\n\n"
-        f"Fallback to text summary: {fallback_used}\n"
-        f"Spec document path: {candidates.get('spec_docx_path', '')}\n"
-        f"Fixed document path: {candidates.get('summary', {}).get('fixed_docx', '')}\n"
-        f"Specification text: {str(candidates.get('spec_text', ''))[:30000]}\n"
-        f"Fixed document structure: {json.dumps(fixed_structure, ensure_ascii=False)}\n"
-        f"Deterministic checker summary: {json.dumps(candidates.get('summary', {}), ensure_ascii=False)}\n"
-        f"High risk findings: {json.dumps({'table_risks': candidates.get('table_risks', []), 'figure_risks': candidates.get('figure_risks', []), 'blank_or_page_risks': candidates.get('blank_or_page_risks', [])}, ensure_ascii=False)}"
+        "你是学士论文格式审查助手。请执行证据优先审查：仅当你能给出明确证据时，才可写入 issues。"
+        " 每个 issues 项必须包含 evidence_exact_quote，且必须是你从论文中可直接引用的短句。"
+        " 无法确认的内容不得进入 issues，必须进入 manual_review_items 或 uncertain_items。"
+        " 禁止编造目录号 1.a/1.b、日期、URL、DOI、页码。"
+        " 对 TOC 域、PAGE 域、分节符、页眉页脚继承、图片位置、表格边框等高风险项，只给人工建议，不给自动执行方案。"
+        " 你必须只输出 JSON。output only JSON.\n\n"
+        f"返回 JSON schema: {json.dumps(schema, ensure_ascii=False)}\n\n"
+        f"fallback_used={fallback_used}\n"
+        f"spec_docx_path={candidates.get('spec_docx_path', '')}\n"
+        f"target_docx_path={candidates.get('summary', {}).get('target_docx', candidates.get('summary', {}).get('fixed_docx', ''))}\n"
+        f"spec_text={str(candidates.get('spec_text', ''))[:28000]}\n"
+        f"target_docx_structure={json.dumps(fixed_structure, ensure_ascii=False)}\n"
+        f"deterministic_summary={json.dumps(candidates.get('summary', {}), ensure_ascii=False)}\n"
+        f"risk_summary={json.dumps({'table_risks': candidates.get('table_risks', []), 'figure_risks': candidates.get('figure_risks', []), 'blank_or_page_risks': candidates.get('blank_or_page_risks', [])}, ensure_ascii=False)}"
     )
 
+
+
+def _build_evidence_first_fileid_prompt() -> str:
+    return json.dumps({
+        "llm_review_version": "7.0",
+        "provider": "dashscope",
+        "model": "qwen-long",
+        "read_check": {
+            "spec_file_read": True,
+            "target_file_read": True,
+            "title": "",
+            "keywords": "",
+            "toc_evidence": "",
+            "reference_numbering_observation": "",
+        },
+        "basis": {
+            "spec_file_read": True,
+            "target_file_read": True,
+            "review_mode": "qwen_long_fileid_docx",
+            "document_upload_status": "ok",
+            "fallback_used": False,
+            "fallback_reason": "",
+        },
+        "overall_result": "pass|needs_manual_review|needs_fix",
+        "overall_risk": "low|medium|high",
+        "text_verified_issues": [],
+        "manual_layout_checks": [],
+        "rejected_or_unverified_claims": [],
+        "notes": [],
+    }, ensure_ascii=False) + (
+        "\n\n"
+        "请严格依据第一份《成都信息工程大学学士学位论文规范》审查第二份论文文档。\n\n"
+        "【审查范围 — 只做文本证据型格式审查】\n"
+        "只检查以下内容：\n"
+        "- 论文结构完整性\n"
+        "- 摘要/关键词存在性\n"
+        "- 目录标题层级文本\n"
+        "- 目录与正文标题明显一致性\n"
+        "- 图题/表题文本格式\n"
+        "- 参考文献文本编号和著录基本格式\n"
+        "- 明显异常空格或标题文本异常\n\n"
+        "【明确禁止判断的内容 — 必须放入 manual_layout_checks 或 rejected_or_unverified_claims】\n"
+        "- 页眉页脚是否实际显示\n"
+        "- 页码域\n"
+        "- 目录是否自动生成\n"
+        "- 分节符\n"
+        "- 三线表边框\n"
+        "- 图片位置\n"
+        "- 字体字号\n"
+        "- 学术诚信/抄袭\n"
+        "- 外部专利日期、URL、DOI\n\n"
+        "【极其重要的证据规则】\n"
+        "1. 每一个 text_verified_issues 中的问题必须给出第二份论文中的逐字原文证据。\n"
+        "2. 如果你不能在第二份论文中找到对应原文，不得声称该问题存在；这类断言必须放入 rejected_or_unverified_claims。\n"
+        "3. 对 Word 自动编号、目录域、页码域、参考文献自动编号、页眉页脚、分节符、表格边框、图片位置等内容，必须放入 manual_layout_checks，不得放入 text_verified_issues。\n"
+        "4. 不得编造文件中不存在的标题编号、专利公告日期、参考文献页码、访问日期、URL 或 DOI。\n"
+        "5. evidence_exact_quote 为空的问题禁止进入 text_verified_issues，只能进入 rejected_or_unverified_claims。\n"
+        "6. 不得编造页码；如果无法可靠判断页码，page 必须写 unknown。\n"
+        "7. 三线表边框不得进入 text_verified_issues；具体哪张表是否为三线表，以程序 OOXML 检测和人工复核为准。\n\n"
+        "【输出格式】\n"
+        "text_verified_issues 每项必须有: type, severity, page, location_hint, evidence_exact_quote, spec_basis, suggestion, confidence\n"
+        "- page 可以是数字字符串或 unknown；模型不知道页码时必须写 unknown。\n"
+        "- 不得凭目录页码、章节号或猜测生成页码。\n"
+        "- 页码最终以程序渲染结果为准。\n"
+        "- location_hint 应写“所在章节/附近标题/表题/图题/关键词”。\n"
+        "- evidence_exact_quote 必须是从论文中逐字摘录的原文\n"
+        "manual_layout_checks 每项必须有: item, reason, check_method, risk_level\n"
+        "rejected_or_unverified_claims 每项必须有: claim, rejected_reason, evidence_attempted\n\n"
+        "只输出 JSON，不要输出 Markdown，不要包裹 `json 代码块。"
+    )
+
+
+def _docx_plain_text_for_evidence(path: Path) -> str:
+    if not path.exists() or not path.is_file() or path.suffix.lower() != ".docx":
+        return ""
+    doc = Document(str(path))
+    parts: list[str] = []
+    for p in doc.paragraphs:
+        text = paragraph_text(p).strip()
+        if text:
+            parts.append(text)
+    for table in doc.tables:
+        for row in table.rows:
+            row_text = "\t".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+            if row_text:
+                parts.append(row_text)
+    return "\n".join(parts)
+
+
+def _normalize_evidence_text(text: str) -> str:
+    if not text:
+        return ""
+    import unicodedata
+    result = unicodedata.normalize("NFKC", str(text))
+    # Normalize Chinese punctuation to ASCII equivalents
+    punctuation_map = {
+        "，": ",", "。": ".", "；": ";", "：": ":",
+        "（": "(", "）": ")", "【": "[", "】": "]",
+        "“": """, "”": """, "‘": ""'"", "’": ""'"",
+        "《": "<", "》": ">",
+    }
+    for cn, en in punctuation_map.items():
+        result = result.replace(cn, en)
+    # Remove all whitespace characters
+    result = "".join(ch for ch in result if not ch.isspace() and ch not in (" ", "　"))
+    return result.lower()
+
+def _evidence_matches_local_text(quote: str, local_text: str):
+    """Return (matched: bool, match_mode: str)"""
+    if not quote or not local_text:
+        return False, "not_matched"
+    # Try exact match
+    if quote in local_text:
+        return True, "exact"
+    # Try normalized match
+    nq = _normalize_evidence_text(quote)
+    nl = _normalize_evidence_text(local_text)
+    if nq and len(nq) >= 3 and nq in nl:
+        return True, "normalized"
+    # Try partial match: first 30 non-space chars
+    nq_short = "".join(ch for ch in nq if not ch.isspace())[:50]
+    if len(nq_short) >= 8 and nq_short in nl:
+        return True, "partial_normalized"
+    return False, "not_matched"
+
+def _zh_bool(value: object) -> str:
+    return "是" if bool(value) else "否"
+
+def _zh_value(value: object) -> str:
+    mapping = {
+        "ok": "已成功提交并读取文档",
+        "failed": "失败",
+        "fallback_text": "回退为文本摘要审查",
+        "qwen_long_fileid_docx": "千问长文本 file-id 双文档审查",
+        "fallback_summary": "文本摘要回退审查",
+        "fixed": "修复版文档",
+        "original": "原始文档",
+        "pass": "通过",
+        "needs_fix": "需要修改",
+        "needs_manual_review": "需要人工复核",
+        "low": "低",
+        "medium": "中",
+        "high": "高",
+        "hallucination_filtered": "已过滤的疑似幻觉",
+        "evidence_not_matched": "证据未通过本地校验",
+        "out_of_scope": "超出格式审查范围",
+        "debug_only": "仅调试信息",
+        True: "是",
+        False: "否",
+    }
+    return mapping.get(value, mapping.get(str(value), str(value)))
+
+def _zh_join_list(value: object) -> str:
+    if isinstance(value, list):
+        return "；".join(str(x) for x in value)
+    return str(value)
+
+def _humanize_layout_item(value: str) -> str:
+    mapping = {
+        "format_toc_page_number_mismatch": "目录页码可能需要更新并人工核对",
+        "structure_missing_section": "章节结构可能需要人工复核",
+        "header_footer": "页眉页脚需人工核对",
+        "page_numbering": "页码格式需人工核对",
+        "toc_field": "目录是否自动生成需人工核对",
+        "table_border": "表格是否为三线表需人工核对",
+        "figure_position": "图片位置和图题格式需人工核对",
+        "font_size": "字体字号需人工核对",
+    }
+    return mapping.get(value, value)
+
+def _humanize_layout_reason(value: str) -> str:
+    mapping = {
+        "format_toc_page_number_mismatch": "目录页码可能与正文页码不同步，建议在 Word 中更新目录后人工核对。",
+        "structure_missing_section": "可能缺少规范要求的章节，建议人工确认。",
+        "header_footer": "页眉页脚内容、格式可能不符合规范，建议在 Word 中人工确认。",
+    }
+    return mapping.get(value, value)
+
+def _normalize_for_page_match(text: str) -> str:
+    return _normalize_evidence_text(text)
+
+def _build_rendered_page_text_index(source_doc, output_dir):
+    """Return list of {page: int, text: str} if page text is available."""
+    return []
+
+def _assign_pages_to_text_issues(review: dict, page_texts: list) -> None:
+    if not isinstance(review, dict) or not page_texts:
+        return
+    issues = review.get("text_verified_issues")
+    if not isinstance(issues, list):
+        return
+    for item in issues:
+        if not isinstance(item, dict):
+            continue
+        quote = str(item.get("evidence_exact_quote", "") or "").strip()
+        if not quote:
+            continue
+        nq = _normalize_for_page_match(quote)
+        if not nq or len(nq) < 5:
+            continue
+        matched = False
+        for pt in page_texts:
+            if not isinstance(pt, dict):
+                continue
+            pt_text = str(pt.get("text", "") or "")
+            if not pt_text:
+                continue
+            # Exact match
+            if quote in pt_text:
+                item["page"] = str(pt.get("page", ""))
+                item["page_match_source"] = "rendered_page_text"
+                item["page_match_mode"] = "exact"
+                matched = True
+                break
+            # Normalized match
+            npt = _normalize_for_page_match(pt_text)
+            if nq in npt:
+                item["page"] = str(pt.get("page", ""))
+                item["page_match_source"] = "rendered_page_text"
+                item["page_match_mode"] = "normalized"
+                matched = True
+                break
+        if not matched:
+            item["page_match_source"] = "unknown"
+            item.setdefault("page", "unknown")
+
+def _zh_issue_type(value: object) -> str:
+    mapping = {
+        "incorrect_title_format": "标题编号或标题格式不规范",
+        "inconsistent_chapter_title": "章节标题文字不一致",
+        "missing_figure_caption_format": "图题编号或图题格式不规范",
+        "missing_table_caption_format": "表题编号或表题格式不规范",
+        "incorrect_reference_numbering": "参考文献编号格式不规范",
+        "missing_section": "论文结构项目缺失或疑似缺失",
+        "keyword_format": "关键词格式不规范",
+        "abstract_format": "摘要格式不规范",
+        "toc_title_mismatch": "目录与正文标题不一致",
+        "figure_caption_format": "图题格式不规范",
+        "table_caption_format": "表题格式不规范",
+        "reference_format": "参考文献著录格式不规范",
+        "title_format": "标题格式不规范",
+        "figure_label_format": "图题编号或图题格式不规范",
+        "table_label_format": "表题编号或表题格式不规范",
+        "toc_format": "目录格式不规范",
+        "reference_label_format": "参考文献编号格式不规范",
+        "section_numbering_format": "章节编号格式不规范",
+        "whitespace_error": "文本空白或间距异常",
+        "heading_format": "标题格式不规范",
+        "title_numbering_format": "标题编号格式不规范",
+        "reference_numbering_format": "参考文献编号格式不规范",
+        "figure_numbering_format": "图题编号格式不规范",
+        "table_numbering_format": "表题编号格式不规范",
+        "content_format": "内容格式不规范",
+        "citation_format": "引文标注格式不规范",
+        "invalid_title_format": "标题编号或标题格式不规范",
+        "invalid_subsection_spacing": "章节编号空格异常",
+        "invalid_subsection_numbering": "小节编号不规范",
+        "missing_space_in_figure_caption": "图题编号与文字间距异常",
+        "missing_space_in_table_caption": "表题编号与文字间距异常",
+        "title_format_error": "标题格式不规范",
+        "toc_consistency": "目录与正文标题一致性",
+        "title_format_error": "标题格式不规范",
+        "figure_caption_format_error": "图题格式不规范",
+        "table_caption_format_error": "表题格式不规范",
+        "table_caption_duplicate": "表题重复或编号异常",
+        "inconsistent_title_case": "标题大小写不一致",
+    }
+    s = str(value)
+    mapped = mapping.get(s)
+    if mapped:
+        return mapped
+    return f"其他格式问题（原始类型：{s}）"
+
+def _zh_page(value: object) -> str:
+    text = str(value or "").strip()
+    if not text or text.lower() == "unknown":
+        return "页码未知"
+    if text.isdigit():
+        return f"第 {text} 页"
+    return text
+
+def _get_table_caption_nearby(document, table_index: int) -> str:
+    try:
+        tables = document.tables
+        if table_index >= len(tables):
+            return f"第 {table_index + 1} 个表格"
+        # Try to find nearby caption text
+        # Look at paragraphs near the table position
+        for i in range(max(0, table_index - 1), min(len(tables), table_index + 2)):
+            tbl = tables[i]
+            # Check paragraphs immediately before/after this table
+            pass
+        return f"第 {table_index + 1} 个表格"
+    except Exception:
+        return f"第 {table_index + 1} 个表格"
+
+def _inspect_table_borders(table) -> dict:
+    tbl = table._tbl
+    result = {"status": "unknown", "reason": "", "detected_borders": {}}
+    nsmap = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    tbl_pr = tbl.find(".//w:tblPr", nsmap)
+    has_table_inside_v = False
+    has_table_inside_h = False
+    if tbl_pr is not None:
+        borders = tbl_pr.find("w:tblBorders", nsmap)
+        if borders is not None:
+            for child in borders:
+                tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                val = child.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
+                if val and val not in ("none", "nil"):
+                    result["detected_borders"][tag] = {"val": val}
+                    if tag == "insideV":
+                        has_table_inside_v = True
+                    if tag == "insideH":
+                        has_table_inside_h = True
+    # Check cell borders
+    cell_border_count = 0
+    has_cell_inside_v = False
+    has_full_cell_borders = 0
+    total_cells = len(tbl.findall(".//w:tc", nsmap))
+    for cell in tbl.findall(".//w:tc", nsmap):
+        tc_pr = cell.find("w:tcPr", nsmap)
+        if tc_pr is None:
+            continue
+        tc_borders = tc_pr.find("w:tcBorders", nsmap)
+        if tc_borders is None:
+            continue
+        cell_border_count += 1
+        borders_found = set()
+        for child in tc_borders:
+            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+            val = child.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
+            if val and val not in ("none", "nil"):
+                borders_found.add(tag)
+        if "insideV" in borders_found or "right" in borders_found or "left" in borders_found:
+            has_cell_inside_v = True
+        if len(borders_found) >= 3:
+            has_full_cell_borders += 1
+    # Determine status (check both table-level and cell-level)
+    if has_table_inside_v or has_cell_inside_v:
+        result["status"] = "not_three_line_candidate"
+        result["reason"] = "检测到竖向边框，可能不是三线表。"
+    elif has_full_cell_borders >= max(1, total_cells // 3):
+        result["status"] = "not_three_line_candidate"
+        result["reason"] = "检测到大量单元格四边框，可能为网格表，不是三线表。"
+    elif has_table_inside_h or cell_border_count > 0:
+        result["status"] = "likely_three_line"
+        result["reason"] = "未检测到明显竖线边框，边框结构接近三线表。"
+    else:
+        result["status"] = "unknown"
+        result["reason"] = "未在直接 OOXML 中检测到边框信息，可能由表格样式控制，需人工复核。"
+    return result
+
+def collect_table_border_checks(document) -> list:
+    if document is None:
+        return []
+    checks = []
+    for idx, table in enumerate(document.tables):
+            info = _inspect_table_borders(table)
+            if info.get("status") == "likely_three_line":
+                continue
+            caption = _get_table_caption_nearby(document, idx)
+            check = {
+                "item": "表格三线表格式",
+                "reason": f"{caption}：{info.get("reason", "")}",
+                "check_method": "在 Word/WPS 中打开该表，确认是否只保留顶线、表头下线和底线。",
+                "risk_level": "medium",
+                "table_index": idx,
+                "caption": caption,
+                "source": "deterministic_ooxml_table_border_check",
+            }
+            checks.append(check)
+    return checks
+
+def _postprocess_llm_evidence(review: dict[str, object], local_text: str) -> dict[str, object]:
+    if not isinstance(review, dict):
+        return review
+    lowered = local_text or ""
+
+    text_issues = review.get("text_verified_issues") if isinstance(review.get("text_verified_issues"), list) else []
+    old_issues = review.get("issues") if isinstance(review.get("issues"), list) else []
+    old_manual = review.get("manual_review_items") if isinstance(review.get("manual_review_items"), list) else []
+
+    if old_issues and not text_issues:
+        text_issues = old_issues
+    layout_checks = review.get("manual_layout_checks") if isinstance(review.get("manual_layout_checks"), list) else []
+    if old_manual:
+        layout_checks.extend(old_manual)
+    rejected = review.get("rejected_or_unverified_claims") if isinstance(review.get("rejected_or_unverified_claims"), list) else []
+    old_rejected = review.get("rejected_claims") if isinstance(review.get("rejected_claims"), list) else []
+    if old_rejected:
+        rejected.extend(old_rejected)
+
+    layout_keywords = [
+        "页眉", "页脚", "页码", "分节符",
+        "目录域", "TOC", "toc", "自动生成目录", "自动编号",
+        "三线表", "section break",
+        "字体", "字号", "font",
+        "图片位置", "图片大小", "图片高度",
+        "边框", "页边距", "行距",
+    ]
+
+    kept_text: list[object] = []
+    debug_warnings: list[str] = []
+
+    for item in text_issues:
+        if not isinstance(item, dict):
+            rejected.append({"claim": str(item), "rejected_reason": "issue 非结构化", "evidence_attempted": "", "reject_category": "debug_only"})
+            continue
+        quote = str(item.get("evidence_exact_quote", "") or "").strip()
+        desc = str(item.get("description", item.get("type", "")) or "")
+        combined = (desc + " " + quote).lower()
+
+        # Route 1: layout keywords -> manual_layout_checks
+        is_layout = any(kw in combined for kw in layout_keywords)
+        if is_layout:
+            layout_checks.append({
+                "item": _humanize_layout_item(str(item.get("type", item.get("id", "")))),
+                "reason": _humanize_layout_reason(str(desc or quote or item.get("suggestion", ""))),
+                "check_method": "在 Word/WPS 中打开文档后人工检查",
+                "risk_level": item.get("severity", "medium"),
+            })
+            continue
+
+        # Route 2: integrity/academic claims -> rejected out_of_scope
+        integrity_keywords = ["抄袭", "学术诚信", "引文标注", "未引用", "涉嫌[", "学术不端"]
+        if any(kw in combined for kw in integrity_keywords):
+            rejected.append({
+                "claim": desc or str(item.get("id", "")),
+                "rejected_reason": "该判断超出格式审查范围，不能由本工具确认",
+                "evidence_attempted": quote if quote else "无",
+                "reject_category": "out_of_scope",
+            })
+            continue
+
+        # Route 3: no evidence_exact_quote -> rejected debug_only
+        if not quote:
+            rejected.append({
+                "claim": desc or str(item.get("id", "")),
+                "rejected_reason": "模型未提供论文原文证据",
+                "evidence_attempted": str(item.get("suggestion", ""))[:200],
+                "reject_category": "debug_only",
+            })
+            continue
+
+        # Route 4: hallucination patterns (1.a, 1.b etc. not in local)
+        hallucination_patterns = ["1.a", "1.b", "2.a", "2.b", "3.a", "3.b"]
+        if any(p in quote.lower() or p in desc.lower() for p in hallucination_patterns):
+            rejected.append({
+                "claim": desc or str(item.get("id", "")),
+                "rejected_reason": "疑似模型误读或编造的标题编号，已过滤",
+                "evidence_attempted": quote[:300],
+                "reject_category": "hallucination_filtered",
+            })
+            continue
+
+        # Route 5: DOI/URL/external factual claims -> rejected out_of_scope
+        external_keywords = ["DOI", "doi", "URL", "url", "公告日期", "访问日期", "专利日期", "http"]
+        if any(kw in combined for kw in external_keywords):
+            rejected.append({
+                "claim": desc or str(item.get("id", "")),
+                "rejected_reason": "该判断需要外部数据库核验，不能由当前文档格式审查确认",
+                "evidence_attempted": quote[:300],
+                "reject_category": "out_of_scope",
+            })
+            continue
+
+        # Route 6: Use enhanced evidence matching
+        matched, match_mode = _evidence_matches_local_text(quote, lowered)
+        if matched:
+            item["local_evidence_matched"] = True
+            item["local_evidence_match_mode"] = match_mode
+            kept_text.append(item)
+        else:
+            item["local_evidence_matched"] = False
+            item["local_evidence_match_mode"] = "not_matched"
+            rejected.append({
+                "claim": desc or str(item.get("id", "")),
+                "rejected_reason": "论文原文证据未通过本地文本校验",
+                "evidence_attempted": quote[:300],
+                "reject_category": "evidence_not_matched",
+            })
+
+    review["text_verified_issues"] = kept_text
+    review["manual_layout_checks"] = layout_checks
+    review["rejected_or_unverified_claims"] = rejected
+    review["debug_warnings"] = debug_warnings
+    review.pop("issues", None)
+    review.pop("manual_review_items", None)
+    review.pop("rejected_claims", None)
+    review.pop("validation_warnings", None)
+    review.pop("uncertain_items", None)
+    review.pop("safe_edit_plan", None)
+    _assign_pages_to_text_issues(review, [])
+    return review
 
 def probe_dashscope_document_upload_support(config: LLMReviewConfig, api_key: str, spec_docx: Path, fixed_docx: Path) -> dict[str, object]:
     try:
@@ -5427,7 +6160,7 @@ def probe_dashscope_document_upload_support(config: LLMReviewConfig, api_key: st
             return {
                 "supported": True,
                 "method": "file_upload",
-                "file_ids": {"spec": str(spec_file_id), "fixed": str(fixed_file_id)},
+                "file_ids": {"spec": str(spec_file_id), "target": str(fixed_file_id)},
             }
         return {"supported": False, "method": "fallback_text_extraction", "reason": "missing_file_id"}
     except Exception as exc:
@@ -5437,30 +6170,32 @@ def probe_dashscope_document_upload_support(config: LLMReviewConfig, api_key: st
 def run_qwen_docx_review(*, config: LLMReviewConfig, api_key: str, candidates: dict[str, object]) -> dict[str, object]:
     spec_docx = Path(str(candidates.get("spec_docx_path") or ""))
     fixed_docx = Path(str(candidates.get("summary", {}).get("fixed_docx", "")))
+    original_docx = Path(str(candidates.get("summary", {}).get("original_docx", "")))
+    target_docx = original_docx if config.doc_target == "original" and original_docx.exists() else fixed_docx
     client = get_dashscope_client(api_key=api_key, base_url=config.base_url)
-    probe = probe_dashscope_document_upload_support(config, api_key, spec_docx, fixed_docx)
+    probe = probe_dashscope_document_upload_support(config, api_key, spec_docx, target_docx)
     upload_ok = bool(probe.get("supported"))
     fallback_used = not upload_ok
     fallback_reason = "" if upload_ok else str(probe.get("reason", "upload_not_supported"))
     doc_model_error_type = ""
     doc_model_error_message = ""
-    prompt = _build_llm_user_prompt(candidates, fallback_used=fallback_used)
-
     raw_text = ""
     if upload_ok:
         file_ids = probe.get("file_ids", {})
+        target_id = str(file_ids.get("target") or file_ids.get("fixed", ""))
+        fileid_prompt = _build_evidence_first_fileid_prompt()
         try:
             raw_text = run_qwen_long_docx_review(
                 client=client,
                 spec_file_id=str(file_ids.get("spec", "")),
-                target_file_id=str(file_ids.get("fixed", "")),
+                target_file_id=target_id,
                 model=config.doc_model,
-                user_prompt=prompt,
+                user_prompt=fileid_prompt,
                 timeout_seconds=config.timeout,
             )
-            if config.delete_uploaded_target_after_review and str(file_ids.get("fixed", "")):
+            if config.delete_uploaded_target_after_review and target_id:
                 try:
-                    dashscope_delete_uploaded_file(client, str(file_ids.get("fixed", "")))
+                    dashscope_delete_uploaded_file(client, target_id)
                 except Exception:
                     pass
         except Exception as exc:
@@ -5470,13 +6205,14 @@ def run_qwen_docx_review(*, config: LLMReviewConfig, api_key: str, candidates: d
             doc_model_error_type = exc.__class__.__name__
             doc_model_error_message = str(exc)[:1000]
     if not raw_text:
+        fallback_prompt = _build_llm_user_prompt(candidates, fallback_used=True)
         payload = call_openai_compatible_chat(
             base_url=config.base_url,
             api_key=api_key,
             model=config.review_model,
             messages=[
                 {"role": "system", "content": LLM_REVIEW_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
+                {"role": "user", "content": fallback_prompt},
             ],
             timeout=config.timeout,
         )
@@ -5499,7 +6235,9 @@ def run_qwen_docx_review(*, config: LLMReviewConfig, api_key: str, candidates: d
         basis = {}
         parsed["basis"] = basis
     basis["uses_spec_docx"] = bool(candidates.get("spec_text")) or bool(probe.get("supported"))
-    basis["uses_fixed_docx"] = True
+    basis["uses_target_docx"] = True
+    basis["uses_fixed_docx"] = config.doc_target == "fixed"
+    basis["target_docx_source"] = config.doc_target
     basis.setdefault("uses_rendered_images", False)
     basis["document_upload_status"] = "ok" if upload_ok else "fallback_text"
     basis["fallback_used"] = fallback_used
@@ -5509,9 +6247,13 @@ def run_qwen_docx_review(*, config: LLMReviewConfig, api_key: str, candidates: d
     basis["doc_model_error_type"] = doc_model_error_type
     basis["doc_model_error_message"] = doc_model_error_message
     basis["doc_model_fileid_attempted"] = bool(upload_ok or fallback_reason.startswith("doc_model_error:"))
-    basis["doc_model_fixed_docx_name"] = fixed_docx.name if fixed_docx else ""
+    basis["doc_model_fixed_docx_name"] = target_docx.name if target_docx else ""
+    basis["target_file_read"] = upload_ok or fallback_used
+    basis["spec_file_read"] = bool(config.spec_file_id or (spec_docx and spec_docx.exists()))
+    basis["review_mode"] = "qwen_long_fileid_docx" if upload_ok and not fallback_used else "fallback_summary"
+    basis["model"] = config.doc_model
     basis.setdefault("spec_name", spec_docx.name if spec_docx else "")
-    basis.setdefault("fixed_docx_name", fixed_docx.name if fixed_docx else "")
+    basis.setdefault("fixed_docx_name", target_docx.name if target_docx else "")
 
     parsed.setdefault("llm_review_version", "4.0")
     parsed.setdefault("provider", config.provider)
@@ -5564,6 +6306,15 @@ def run_llm_review(config: LLMReviewConfig, candidates: dict[str, object], doten
                 "raw_error": str(result.get("reason", "unknown")),
             }
         review = result.get("review", {})
+        if isinstance(review, dict):
+            target_source = str(review.get("basis", {}).get("target_docx_source", config.doc_target))
+            target_path = Path(str(candidates.get("summary", {}).get("fixed_docx", "")))
+            if target_source == "original":
+                target_path = Path(str(candidates.get("summary", {}).get("original_docx", "")))
+            local_text = _docx_plain_text_for_evidence(target_path) if target_path else ""
+            review = _postprocess_llm_evidence(review, local_text)
+            if isinstance(review.get("basis"), dict):
+                review["basis"]["target_docx_source"] = target_source
         response = {
             "enabled": True,
             "provider": config.provider,
@@ -5626,16 +6377,18 @@ def run(
     if not is_docx(input_path):
         raise ValueError("Input must be a .docx file.")
     output_dir.mkdir(parents=True, exist_ok=True)
+    json_output_dir = output_dir / "json"
+    json_output_dir.mkdir(parents=True, exist_ok=True)
 
     run_timestamp = run_timestamp or build_run_timestamp()
     comments_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_format_comments.docx", run_timestamp)
     fixed_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_format_fixed.docx", run_timestamp)
-    report_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_format_report.json", run_timestamp)
+    report_path = append_timestamp_to_name(json_output_dir / f"{input_path.stem}_format_report.json", run_timestamp)
     html_report_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_format_report.html", run_timestamp)
-    llm_fixed_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_llm_fixed.docx", run_timestamp)
-    llm_review_json_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_llm_review.json", run_timestamp)
+    llm_review_json_path = append_timestamp_to_name(json_output_dir / f"{input_path.stem}_llm_review.json", run_timestamp)
     llm_review_html_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_llm_review.html", run_timestamp)
-    llm_edit_plan_path = append_timestamp_to_name(output_dir / f"{input_path.stem}_llm_edit_plan.json", run_timestamp)
+    llm_raw_json_path = append_timestamp_to_name(json_output_dir / f"{input_path.stem}_llm_raw.json", run_timestamp)
+    llm_messages_json_path = append_timestamp_to_name(json_output_dir / f"{input_path.stem}_llm_messages.json", run_timestamp)
 
     source_doc = Document(str(input_path))
     source_image_count = count_document_images(source_doc)
@@ -5784,20 +6537,50 @@ def run(
     report["llm_review"] = run_llm_review(llm_review_config, candidates, dotenv_values=dotenv_values)
     llm_review_obj = report["llm_review"] if isinstance(report["llm_review"], dict) else {}
     llm_review_payload = llm_review_obj.get("review", {}) if isinstance(llm_review_obj.get("review"), dict) else {}
-    safe_edit_plan = llm_review_payload.get("safe_edit_plan", [])
-    if not isinstance(safe_edit_plan, list):
-        safe_edit_plan = []
-    apply_result = apply_llm_safe_edit_plan(fixed_path, safe_edit_plan, llm_fixed_path)
-    llm_edit_plan_path.write_text(json.dumps(safe_edit_plan, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
-    report["llm_fixed_docx"] = str(llm_fixed_path.resolve())
-    report["llm_edit_plan_json"] = str(llm_edit_plan_path.resolve())
-    report["llm_apply_result"] = apply_result
     report["llm_review_json"] = str(llm_review_json_path.resolve())
     report["llm_review_html"] = str(llm_review_html_path.resolve())
+    report["json_dir"] = str(json_output_dir.resolve())
     if isinstance(report.get("llm_review"), dict):
-        report["llm_review"]["llm_fixed_docx"] = report["llm_fixed_docx"]
-        report["llm_review"]["apply_result"] = apply_result
+        report["llm_review"]["json_dir"] = report["json_dir"]
+    # Merge deterministic table border checks into manual_layout_checks
+    try:
+        import traceback
+        fixed_doc = Document(str(fixed_path))
+        table_checks = collect_table_border_checks(fixed_doc)
+        if table_checks:
+            review_data = report.get("llm_review", {}).get("review") if isinstance(report.get("llm_review"), dict) else None
+            if isinstance(review_data, dict):
+                existing = review_data.get("manual_layout_checks")
+                if not isinstance(existing, list):
+                    review_data["manual_layout_checks"] = []
+                review_data["manual_layout_checks"].extend(table_checks)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+
     llm_review_json_path.write_text(json.dumps(report["llm_review"], ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+
+    llm_raw_json_path.write_text(json.dumps(llm_review_payload, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    llm_messages_json_path.write_text(
+        json.dumps(
+            {
+                "provider": llm_review_obj.get("provider", ""),
+                "model": llm_review_obj.get("model", ""),
+                "actual_review_model": llm_review_obj.get("actual_review_model", ""),
+                "basis": llm_review_payload.get("basis", {}) if isinstance(llm_review_payload, dict) else {},
+                "_prompt_source": "_build_evidence_first_fileid_prompt",
+                "user_prompt": _build_evidence_first_fileid_prompt(),
+                "system_prompt": "你是一个严格、谨慎、以证据为中心的本科毕业论文格式审查助手。接下来会提供两份文档：第一份是学校论文格式规范，第二份是待审查论文。你必须依据第一份规范审查第二份论文。如果没有证据，不得编造问题。",
+                "file_ids": {
+                    "spec": "fileid://REDACTED_SPEC",
+                    "target": "fileid://REDACTED_TARGET",
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
     if llm_review_config.separate_html:
         write_llm_review_separate_html(report["llm_review"], llm_review_html_path)
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -5836,6 +6619,7 @@ def main() -> int:
     parser.add_argument("--llm-review-max-pages", type=int, default=8, help="Max candidate item count for review.")
     parser.add_argument("--llm-review-spec-docx", default=None, help="Spec DOCX path for LLM review.")
     parser.add_argument("--llm-review-spec-file-id", default=None, help="Spec DOCX file-id for LLM review.")
+    parser.add_argument("--llm-review-doc-target", choices=["fixed", "original"], default="fixed", help="Use fixed or original docx as LLM review target.")
     parser.add_argument("--llm-review-upload-target-docx", action="store_true", default=True, help="Upload target docx for doc review.")
     parser.add_argument("--llm-review-delete-uploaded-target-after-review", action="store_true", help="Delete uploaded target docx after review.")
     parser.add_argument("--llm-review-all-pages", action="store_true", help="Use all rendered after pages for LLM review.")

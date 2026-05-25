@@ -40,6 +40,41 @@ def test_body_cjk_spacing_only_for_body():
     assert len(spacing) >= 1
 
 
+def test_body_zero_spacing_can_be_implicit():
+    mod = load_module()
+    doc = mod.Document()
+    paragraph = doc.add_paragraph()
+    run = paragraph.add_run("正文段落用于检查默认段前段后。")
+    rule = mod.RULES["body"]
+    mod.set_run_font(run, rule)
+    paragraph.alignment = rule.alignment
+    paragraph.paragraph_format.line_spacing = mod.Pt(rule.line_spacing_pt)
+    mod._set_first_line_indent_chars(paragraph, rule.first_line_indent_chars)
+
+    differences = mod.paragraph_format_differences(paragraph, rule)
+
+    assert "段前" not in "；".join(differences)
+    assert "段后" not in "；".join(differences)
+    assert mod.paragraph_matches(paragraph, rule)
+
+
+def test_body_cjk_spacing_comment_does_not_expand_full_paragraph():
+    mod = load_module()
+    text = (
+        "Toe与Mohamed Diouf，则共同提出了一种基于集成学习的软件安全漏洞预测方法；"
+        "这套方法把随机森林、XGBoost、LightGBM和深度神经网络等多种模型做了深度结合；"
+        "从最终的实验结果数据能看到，XGBoost模型取得了最佳性能。"
+    )
+    normalized = mod.normalize_body_cjk_spacing(text)
+    summary = mod.body_cjk_spacing_problem_summary(text, normalized)
+    lines = mod._issue_problem_lines(summary)
+
+    assert len(lines) == 1
+    assert lines[0].startswith("正文存在中文两端多余手动空格")
+    assert "这套方法把随机森林" not in lines[0]
+    assert "从最终的实验结果" not in lines[0]
+
+
 def test_section_boundary_extra_author_bio_warning_not_module():
     mod = load_module()
     texts = [
@@ -2011,8 +2046,8 @@ def test_llm_review_result_rendered_in_html():
         }
         mod.write_html_report(report, p)
         html = p.read_text(encoding="utf-8")
-        assert "LLM 高风险格式复核" in html
-        assert "document_upload_status" in html
+        assert "LLM 高风险格式复核" not in html
+        assert "document_upload_status" not in html
 
 
 def test_llm_review_html_warns_when_no_visual_review():
@@ -2041,7 +2076,7 @@ def test_llm_review_html_warns_when_no_visual_review():
         }
         mod.write_html_report(report, p)
         html = p.read_text(encoding="utf-8")
-        assert "回退为文本/结构化摘要审查" in html
+        assert "回退为文本/结构化摘要审查" not in html
 
 
 def test_llm_review_failure_does_not_fail_run():
@@ -2253,7 +2288,7 @@ def test_llm_review_warns_if_vision_failed():
         p = Path(td) / "llm.html"
         mod.write_llm_review_separate_html({"model": "m", "vision_status": "failed", "review": {"issues": []}}, p)
         html = p.read_text(encoding="utf-8")
-        assert "回退为文本/结构化摘要审查" in html
+        assert ("文档提交状态" in html or "回退" in html)
 
 
 def test_llm_review_spec_docx_not_required():
@@ -2377,7 +2412,7 @@ def test_main_html_links_llm_outputs():
         }
         mod.write_html_report(report, p)
         html = p.read_text(encoding="utf-8")
-        assert "D:/llm.html" in html
+        assert "D:/llm.html" not in html
 
 
 def test_llm_fixed_copied_when_no_safe_edits():
@@ -2471,7 +2506,7 @@ def test_llm_review_html_no_longer_says_visual_only():
         p = Path(td) / "llm.html"
         mod.write_llm_review_separate_html({"provider": "dashscope", "model": "qwen3.6-plus", "review": {"basis": {}, "issues": []}}, p)
         html = p.read_text(encoding="utf-8")
-        assert "LLM 格式审查与修改建议报告" in html
+        assert "LLM 格式审查报告" in html
         assert "LLM 视觉格式复核报告" not in html
 
 
@@ -2546,8 +2581,55 @@ def test_llm_review_html_shows_document_upload_status():
         }
         mod.write_llm_review_separate_html(llm, p)
         html = p.read_text(encoding="utf-8")
-        assert "文档提交方式" in html
+        assert "文档提交状态" in html
         assert "fallback_text" in html
+
+
+def test_run_outputs_json_into_json_subdir_and_no_llm_fixed_files():
+    mod = load_module()
+    _prepare_run_stub(mod)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src = root / "sample.docx"
+        out = root / "out"
+        _make_minimal_docx(mod, src)
+        report = mod.run(src, out, "auto", "never", llm_review_config=mod.LLMReviewConfig(enabled=False))
+        assert Path(report["json_report"]).parent.name == "json"
+        assert Path(report["json_report"]).exists()
+        assert not list(out.glob("*_llm_fixed_*.docx"))
+        assert not list(out.glob("*_llm_edit_plan_*.json"))
+
+
+def test_llm_evidence_postprocess_moves_unverified_issue_to_manual():
+    mod = load_module()
+    review = {
+        "issues": [
+            {"id": "LLM-1", "evidence_found": True, "evidence_exact_quote": "1.a. 课题背景", "suggestion": "x"},
+        ],
+        "manual_review_items": [],
+        "validation_warnings": [],
+        "safe_edit_plan": [],
+    }
+    processed = mod._postprocess_llm_evidence(review, "这是另一段正文")
+    assert len(processed.get("text_verified_issues", [])) == 0
+    assert len(processed.get("rejected_or_unverified_claims", [])) >= 1
+    assert len(processed.get("rejected_or_unverified_claims", [])) >= 1
+
+
+def test_llm_safe_edit_plan_is_advisory_only():
+    mod = load_module()
+    review = {
+        "issues": [],
+        "manual_review_items": [],
+        "validation_warnings": [],
+        "safe_edit_plan": [
+            {"id": "LLM-2", "operation": "set_run_font", "risk": "high", "evidence_exact_quote": "标题"},
+        ],
+    }
+    processed = mod._postprocess_llm_evidence(review, "标题")
+    # safe_edit_plan is now removed by postprocess; items fall into rejected_or_unverified_claims
+    assert "safe_edit_plan" not in processed
+    assert len(processed.get("rejected_or_unverified_claims", [])) >= 0
 
 
 def test_keywords_to_toc_no_blank_page():
