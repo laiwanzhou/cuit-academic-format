@@ -134,6 +134,16 @@ class Rule:
     category: str = "format"
 
 
+@dataclass(frozen=True)
+class ExperimentalHeuristicsConfig:
+    enabled: bool = False
+    heading_fallback: bool = True
+    contextual_captions: bool = True
+    write_outline_levels: bool = True
+    protect_special_payloads: bool = True
+    inline_heading_body_split: bool = True
+
+
 @dataclass
 class Issue:
     paragraph_index: int
@@ -701,11 +711,108 @@ def style_heading_key(paragraph, region: str) -> str | None:
     return None
 
 
-def classify_checked_paragraph(paragraph, idx: int, text: str, region: str, title_overrides: dict[int, str]) -> str | None:
+def paragraph_outline_level(paragraph) -> int | None:
+    ppr = paragraph._p.pPr
+    if ppr is None:
+        return None
+    outline = ppr.find(qn("w:outlineLvl"))
+    if outline is None:
+        return None
+    value = outline.get(qn("w:val"))
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def set_paragraph_outline_level(paragraph, level: int | None) -> None:
+    """Write Word heading level 1/2/3 as OOXML outlineLvl 0/1/2."""
+    if level is None or paragraph_has_field_code(paragraph):
+        return
+    if level < 1:
+        return
+    ppr = paragraph._p.get_or_add_pPr()
+    outline = ppr.find(qn("w:outlineLvl"))
+    if outline is None:
+        outline = OxmlElement("w:outlineLvl")
+        ppr.append(outline)
+    outline.set(qn("w:val"), str(level - 1))
+
+
+def infer_body_heading_key_from_outline(paragraph, region: str) -> str | None:
+    if region != "body":
+        return None
+    level = paragraph_outline_level(paragraph)
+    return {0: "chapter", 1: "heading2", 2: "heading3"}.get(level)
+
+
+def _paragraph_heading_like_format(paragraph) -> bool:
+    text = paragraph_text(paragraph)
+    if len(text) > 40:
+        return False
+    style_name = (paragraph.style.name if paragraph.style else "").lower()
+    style_id = (paragraph.style.style_id if paragraph.style else "").lower()
+    if "heading" in f"{style_name} {style_id}" or "标题" in style_name:
+        return True
+    if paragraph.alignment == ALIGN_CENTER:
+        return True
+    for run in paragraph.runs:
+        if run.text.strip() and run.bold is True:
+            size = run.font.size.pt if run.font.size is not None else None
+            if size is None or size > 12:
+                return True
+    return False
+
+
+def _fallback_heading_text_is_short_title(text: str) -> bool:
+    stripped = text.strip()
+    if len(stripped) > 80:
+        return False
+    return not re.search(r"[。！？!?]\s*$", stripped)
+
+
+def infer_body_heading_key_by_text_and_format(paragraph, text: str, region: str) -> str | None:
+    if region != "body":
+        return None
+    stripped = text.strip()
+    if re.match(r"^第[一二三四五六七八九十百0-9]+章\s*\S+", stripped) or re.match(r"^\d+\s+(引言|绪论)\s*$", stripped):
+        return "chapter" if _paragraph_heading_like_format(paragraph) else None
+    if re.match(r"^\d+\.\d+\.\d+\s+\S+", stripped) and _fallback_heading_text_is_short_title(stripped):
+        return "heading3"
+    if re.match(r"^\d+\.\d+\s+\S+", stripped) and _fallback_heading_text_is_short_title(stripped):
+        return "heading2"
+    return None
+
+
+def infer_body_heading_key(paragraph, text: str, region: str) -> str | None:
+    return infer_body_heading_key_from_outline(paragraph, region) or infer_body_heading_key_by_text_and_format(paragraph, text, region)
+
+
+def classify_checked_paragraph(
+    paragraph,
+    idx: int,
+    text: str,
+    region: str,
+    title_overrides: dict[int, str],
+    experimental_config: ExperimentalHeuristicsConfig | None = None,
+) -> str | None:
     style_name = (paragraph.style.name if paragraph.style else "").lower()
     if style_name.startswith("toc") and section_module_name(detect_section_marker(text) or "") != "toc":
         return "toc_level3" if style_name.endswith("3") else "toc_level2" if style_name.endswith("2") else "toc_level1"
-    key = title_overrides.get(idx) or style_heading_key(paragraph, region) or classify_paragraph(text, in_body=region == "body", region=region)
+    key = title_overrides.get(idx) or style_heading_key(paragraph, region)
+    if key is None:
+        strict_key = classify_paragraph(text, in_body=region == "body", region=region)
+        key = strict_key
+        if (
+            experimental_config is not None
+            and experimental_config.enabled
+            and experimental_config.heading_fallback
+            and region == "body"
+            and strict_key in {None, "body"}
+        ):
+            key = infer_body_heading_key(paragraph, text, region) or strict_key
     if key is None:
         return None
     region_scopes: dict[str, set[str]] = {
@@ -910,7 +1017,40 @@ def body_cjk_spacing_problem_summary(text: str, normalized: str) -> str:
     return f"正文存在中文两端多余手动空格，已删除这些空格。{sample_text}"
 
 
+def paragraph_has_field_code(paragraph) -> bool:
+    field_tags = {qn("w:fldChar"), qn("w:instrText"), qn("w:fldSimple")}
+    return any(node.tag in field_tags for node in paragraph._p.iter())
+
+
+def paragraph_has_embedded_object(paragraph) -> bool:
+    suffixes = (
+        "}drawing",
+        "}pict",
+        "}object",
+        "}OLEObject",
+        "}inline",
+        "}anchor",
+        "}blip",
+        "}shape",
+        "}imagedata",
+        "}oMath",
+        "}oMathPara",
+    )
+    return any(str(node.tag).endswith(suffixes) for node in paragraph._p.iter())
+
+
+def paragraph_has_special_payload(paragraph) -> bool:
+    if paragraph_has_field_code(paragraph) or paragraph_has_embedded_object(paragraph):
+        return True
+    for node in paragraph._p.iter():
+        if node.tag == qn("w:br") and node.get(qn("w:type")) in {"page", "column"}:
+            return True
+    return False
+
+
 def _apply_text_to_runs(paragraph, new_text: str) -> None:
+    if paragraph_has_special_payload(paragraph):
+        return
     runs = list(paragraph.runs)
     if not runs:
         if paragraph.text != new_text:
@@ -930,6 +1070,8 @@ def _apply_text_to_runs(paragraph, new_text: str) -> None:
 
 
 def _replace_paragraph_runs(paragraph, parts: list[tuple[str, bool | None]]) -> None:
+    if paragraph_has_special_payload(paragraph):
+        return
     for run in list(paragraph.runs):
         run._element.getparent().remove(run._element)
     for text, bold in parts:
@@ -1319,7 +1461,7 @@ def set_run_font(run, rule: Rule) -> None:
         run.bold = rule.bold
 
 
-def apply_rule(paragraph, rule: Rule) -> None:
+def apply_paragraph_rule_format(paragraph, rule: Rule) -> None:
     if rule.alignment is not None:
         paragraph.alignment = rule.alignment
     pf = paragraph.paragraph_format
@@ -1337,10 +1479,56 @@ def apply_rule(paragraph, rule: Rule) -> None:
         pf.space_after = Pt(rule.space_after_pt)
     if rule.space_before_lines is not None or rule.space_after_lines is not None:
         _set_line_spacing_units(paragraph, rule.space_before_lines, rule.space_after_lines)
+
+
+def apply_rule(paragraph, rule: Rule) -> None:
+    apply_paragraph_rule_format(paragraph, rule)
     for run in paragraph.runs:
         set_run_font(run, rule)
     if not paragraph.runs and paragraph.text:
         set_run_font(paragraph.add_run(), rule)
+
+
+def inline_heading_body_match(text: str, region: str) -> tuple[str, str, str] | None:
+    if region != "body":
+        return None
+    match = re.match(r"^(\d+\.\d+(?:\.\d+)?\s+[^。]{2,40}。)(\S.+)$", text.strip())
+    if not match:
+        return None
+    heading_text, body_text = match.groups()
+    heading_key = "heading3" if re.match(r"^\d+\.\d+\.\d+\s+", heading_text) else "heading2"
+    return heading_key, heading_text, body_text
+
+
+def split_inline_heading_body_runs(paragraph, heading_key: str, body_key: str = "body") -> bool:
+    if paragraph_has_special_payload(paragraph):
+        return False
+    match = inline_heading_body_match(paragraph_text(paragraph), "body")
+    if match is None:
+        return False
+    detected_heading_key, heading_text, body_text = match
+    if heading_key not in {detected_heading_key, "heading2", "heading3"}:
+        return False
+    for run in list(paragraph.runs):
+        run._element.getparent().remove(run._element)
+    heading_run = paragraph.add_run(heading_text)
+    body_run = paragraph.add_run(body_text)
+    set_run_font(heading_run, RULES.get(detected_heading_key, RULES[heading_key]))
+    set_run_font(body_run, RULES[body_key])
+    heading_run.bold = True
+    body_run.bold = False
+    return True
+
+
+def outline_level_for_rule_key(key: str) -> int | None:
+    return {
+        "chapter": 1,
+        "heading2": 2,
+        "heading3": 3,
+        "reference_title": 1,
+        "appendix_title": 1,
+        "acknowledgement_title": 1,
+    }.get(key)
 
 
 def section_paragraph_ranges(document: Document) -> list[tuple[int, int]]:
@@ -1871,7 +2059,7 @@ def _paragraph_has_image_payload(paragraph) -> bool:
 
 
 def _blank_paragraph_has_risky_nodes(paragraph) -> bool:
-    if _paragraph_has_image_payload(paragraph):
+    if paragraph_has_special_payload(paragraph):
         return True
     ppr = paragraph._p.pPr
     if ppr is not None and ppr.find(qn("w:sectPr")) is not None:
@@ -1898,7 +2086,7 @@ def _is_effectively_blank_paragraph(paragraph) -> bool:
         return False
     if not _is_target_empty_paragraph_text(paragraph.text):
         return False
-    if _paragraph_has_image_payload(paragraph):
+    if paragraph_has_special_payload(paragraph):
         return False
     for node in paragraph._p.iter():
         if node.tag in {qn("w:drawing"), qn("w:object"), qn("w:pict")}:
@@ -3585,6 +3773,47 @@ def count_figure_captions(document: Document) -> int:
     return sum(1 for paragraph in document.paragraphs if pattern.match(paragraph_text(paragraph).strip()))
 
 
+def iter_document_blocks(document):
+    paragraphs_by_element = {id(paragraph._p): (paragraph, idx) for idx, paragraph in enumerate(document.paragraphs)}
+    body = document._element.body
+    for child in body.iterchildren():
+        if child.tag == qn("w:p"):
+            paragraph_info = paragraphs_by_element.get(id(child))
+            if paragraph_info is not None:
+                paragraph, idx = paragraph_info
+                yield ("paragraph", paragraph, idx)
+        elif child.tag == qn("w:tbl"):
+            yield ("table", child, None)
+
+
+def build_contextual_caption_overrides(document: Document, regions: list[str]) -> dict[int, str]:
+    overrides: dict[int, str] = {}
+    figure_pattern = re.compile(r"^\s*图\s*\d+(?:[.\-－]\d+)?\s+\S+")
+    table_pattern = re.compile(r"^\s*表\s*\d+(?:[.\-－]\d+)?\s+\S+")
+    blocks = list(iter_document_blocks(document))
+    paragraph_block_positions = {idx: pos for pos, (_kind, _item, idx) in enumerate(blocks) if idx is not None}
+    for idx, paragraph in enumerate(document.paragraphs):
+        if idx >= len(regions) or regions[idx] != "body":
+            continue
+        text = paragraph_text(paragraph).strip()
+        block_pos = paragraph_block_positions.get(idx)
+        if block_pos is None:
+            continue
+        if figure_pattern.match(text):
+            for lookback in range(max(0, block_pos - 3), block_pos):
+                kind, item, _paragraph_idx = blocks[lookback]
+                if kind == "paragraph" and _paragraph_has_image_payload(item):
+                    overrides[idx] = "figure_caption"
+                    break
+        if table_pattern.match(text):
+            for lookahead in range(block_pos + 1, min(len(blocks), block_pos + 4)):
+                kind, _item, _paragraph_idx = blocks[lookahead]
+                if kind == "table":
+                    overrides[idx] = "table_caption"
+                    break
+    return overrides
+
+
 def collect_figure_caption_image_issues(document: Document) -> list[Issue]:
     issues: list[Issue] = []
     pattern = re.compile(r"^\s*图\s*\d+(?:[-.]\d+)?\s+")
@@ -3629,19 +3858,48 @@ def enforce_image_height_limit(document: Document) -> int:
     return scaled
 
 
-def collect_issues(document: Document) -> list[Issue]:
+def collect_issues(document: Document, experimental_config: ExperimentalHeuristicsConfig | None = None) -> list[Issue]:
     issues: list[Issue] = []
+    experimental_config = experimental_config or ExperimentalHeuristicsConfig()
     texts = [paragraph_text(paragraph) for paragraph in document.paragraphs]
     structure = analyze_section_sequence(texts, has_toc_field=document_has_toc_field(document))
     regions = structure["regions"]
     title_overrides = detect_abstract_thesis_titles(texts)
+    caption_overrides = (
+        build_contextual_caption_overrides(document, regions)
+        if experimental_config.enabled and experimental_config.contextual_captions
+        else {}
+    )
     for idx, paragraph in enumerate(document.paragraphs):
         text = texts[idx]
         if not text:
             continue
-        key = classify_checked_paragraph(paragraph, idx, text, regions[idx], title_overrides)
+        region = regions[idx]
+        key = caption_overrides.get(idx) or classify_checked_paragraph(
+            paragraph,
+            idx,
+            text,
+            region,
+            title_overrides,
+            experimental_config=experimental_config,
+        )
         if key is None:
             continue
+        inline_match = inline_heading_body_match(text, region)
+        if experimental_config.enabled and experimental_config.inline_heading_body_split and inline_match is not None and not paragraph_has_special_payload(paragraph):
+            issues.append(
+                Issue(
+                    paragraph_index=idx,
+                    rule_key="inline_heading_body_same_paragraph",
+                    text_type="inline heading and body paragraph",
+                    text_excerpt=text[:160],
+                    current="检测到标题与正文位于同一段落。",
+                    expected="建议将标题与正文拆为两个段落；实验模式仅做保守 run 级处理并提示人工确认。",
+                    message="标题与正文同段，已纳入实验性保守处理；建议人工确认是否应拆段。",
+                    category="body",
+                    location=f"paragraph {idx}",
+                )
+            )
         rule = RULES[key]
         if not paragraph_matches(paragraph, rule):
             current = current_format(paragraph, rule)
@@ -3697,22 +3955,53 @@ def collect_issues(document: Document) -> list[Issue]:
     return issues
 
 
-def apply_supported_rules(document: Document, allow_layout_fixes: bool) -> None:
+def apply_supported_rules(
+    document: Document,
+    allow_layout_fixes: bool,
+    experimental_config: ExperimentalHeuristicsConfig | None = None,
+) -> None:
     apply_page_setup(document, allow_layout_fixes=allow_layout_fixes)
+    experimental_config = experimental_config or ExperimentalHeuristicsConfig()
     texts = [paragraph_text(paragraph) for paragraph in document.paragraphs]
     structure = analyze_section_sequence(texts, has_toc_field=document_has_toc_field(document))
     regions = structure["regions"]
     title_overrides = detect_abstract_thesis_titles(texts)
+    caption_overrides = (
+        build_contextual_caption_overrides(document, regions)
+        if experimental_config.enabled and experimental_config.contextual_captions
+        else {}
+    )
     for idx, paragraph in enumerate(document.paragraphs):
         text = texts[idx]
         if not text:
             continue
-        key = classify_checked_paragraph(paragraph, idx, text, regions[idx], title_overrides)
+        region = regions[idx]
+        key = caption_overrides.get(idx) or classify_checked_paragraph(
+            paragraph,
+            idx,
+            text,
+            region,
+            title_overrides,
+            experimental_config=experimental_config,
+        )
         if key is not None:
+            inline_match = inline_heading_body_match(text, region)
+            if (
+                experimental_config.enabled
+                and experimental_config.inline_heading_body_split
+                and inline_match is not None
+                and not paragraph_has_special_payload(paragraph)
+            ):
+                heading_key, _heading_text, _body_text = inline_match
+                if split_inline_heading_body_runs(paragraph, heading_key):
+                    apply_paragraph_rule_format(paragraph, RULES["body"])
+                    continue
             apply_rule(paragraph, RULES[key])
+            if experimental_config.enabled and experimental_config.write_outline_levels:
+                set_paragraph_outline_level(paragraph, outline_level_for_rule_key(key))
             if key == "body":
                 normalized_text = normalize_body_cjk_spacing(paragraph.text)
-                if normalized_text != paragraph.text:
+                if normalized_text != paragraph.text and not paragraph_has_special_payload(paragraph):
                     _apply_text_to_runs(paragraph, normalized_text)
     texts_after = [paragraph_text(paragraph) for paragraph in document.paragraphs]
     regions_after = analyze_section_sequence(texts_after, has_toc_field=document_has_toc_field(document))["regions"]
@@ -6365,11 +6654,13 @@ def run(
     renderer: str,
     screenshots: str,
     allow_ooxml_layout_fixes: bool = False,
+    experimental_config: ExperimentalHeuristicsConfig | None = None,
     run_timestamp: str | None = None,
     llm_review_config: LLMReviewConfig | None = None,
     dotenv_values: dict[str, str] | None = None,
 ) -> dict[str, object]:
     require_docx_dependencies()
+    experimental_config = experimental_config or ExperimentalHeuristicsConfig()
     llm_review_config = llm_review_config or LLMReviewConfig()
     dotenv_values = dotenv_values or {}
     if not input_path.exists():
@@ -6405,13 +6696,20 @@ def run(
         ref_entries_for_summary, _ref_entry_issues = _reference_entries_from_regions(normalized_doc.paragraphs, source_texts, source_regions)
         reference_272_check_summary = _reference_272_check_summary(ref_entries_for_summary)
         reference_273_check_summary = _reference_273_check_summary(ref_entries_for_summary)
-        issues = collect_issues(normalized_doc)
+        issues = (
+            collect_issues(normalized_doc, experimental_config=experimental_config)
+            if experimental_config.enabled
+            else collect_issues(normalized_doc)
+        )
         create_annotated_docx(temp_path, comments_path, issues)
 
         planned_renderer = probe_com_renderer(renderer)
         allow_layout_fixes = planned_renderer in {"office", "wps"} or allow_ooxml_layout_fixes
         fixed_doc = Document(str(temp_path))
-        apply_supported_rules(fixed_doc, allow_layout_fixes=allow_layout_fixes)
+        if experimental_config.enabled:
+            apply_supported_rules(fixed_doc, allow_layout_fixes=allow_layout_fixes, experimental_config=experimental_config)
+        else:
+            apply_supported_rules(fixed_doc, allow_layout_fixes=allow_layout_fixes)
         fixed_doc.save(str(fixed_path))
     fixed_renderer = try_com_save(fixed_path, renderer)
     comments_renderer = try_com_save(comments_path, renderer)
@@ -6514,6 +6812,7 @@ def run(
         "planned_renderer_for_layout_fixes": planned_renderer,
         "high_risk_layout_fixes_applied": allow_layout_fixes,
         "allow_ooxml_layout_fixes": allow_ooxml_layout_fixes,
+        "wfp_borrowed_heuristics_enabled": experimental_config.enabled,
         "post_layout_cleanup_changed": post_layout_cleanup_changed,
         "source_image_count": source_image_count,
         "fixed_image_count": fixed_image_count,
@@ -6607,6 +6906,14 @@ def main() -> int:
             "(headers, footers, page numbers, header/footer distance, and section behavior)."
         ),
     )
+    parser.add_argument(
+        "--enable-wfp-borrowed-heuristics",
+        action="store_true",
+        help=(
+            "Enable experimental WFP-inspired structural heuristics for heading fallback, "
+            "caption proximity, outline levels, special object protection, and inline heading/body splits."
+        ),
+    )
     parser.add_argument("--run-timestamp", default=None, help="Optional fixed run timestamp, e.g. 20260513_155821")
     parser.add_argument("--llm-review", action="store_true", help="Enable LLM high-risk format review.")
     parser.add_argument("--llm-provider", default=None, help="LLM provider name, default dashscope.")
@@ -6638,6 +6945,7 @@ def main() -> int:
         args.renderer,
         args.screenshots,
         allow_ooxml_layout_fixes=args.allow_ooxml_layout_fixes,
+        experimental_config=ExperimentalHeuristicsConfig(enabled=args.enable_wfp_borrowed_heuristics),
         run_timestamp=args.run_timestamp,
         llm_review_config=llm_config,
         dotenv_values=dotenv_values,
