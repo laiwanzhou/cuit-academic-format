@@ -24,6 +24,8 @@ from tempfile import TemporaryDirectory
 from typing import Iterable
 from xml.etree import ElementTree as ET
 
+from lxml import etree as LET
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -4023,68 +4025,71 @@ def qname(ns: str, tag: str) -> str:
 def ensure_comments_parts(workdir: Path) -> ET.ElementTree:
     comments_path = workdir / "word" / "comments.xml"
     if comments_path.exists():
-        return ET.parse(comments_path)
-    root = ET.Element(qname(W_NS, "comments"))
-    tree = ET.ElementTree(root)
+        return LET.parse(str(comments_path))
+    root = LET.Element(qname(W_NS, "comments"), nsmap={"w": W_NS})
+    tree = LET.ElementTree(root)
     comments_path.parent.mkdir(parents=True, exist_ok=True)
-    tree.write(comments_path, encoding="utf-8", xml_declaration=True)
+    tree.write(str(comments_path), encoding="utf-8", xml_declaration=True)
     return tree
 
 
 def ensure_content_type(workdir: Path) -> None:
     path = workdir / "[Content_Types].xml"
-    tree = ET.parse(path)
+    tree = LET.parse(str(path))
     root = tree.getroot()
     exists = any(child.attrib.get("PartName") == "/word/comments.xml" for child in root)
     if not exists:
-        override = ET.SubElement(root, qname(CONTENT_NS, "Override"))
+        override = LET.SubElement(root, qname(CONTENT_NS, "Override"))
         override.set("PartName", "/word/comments.xml")
         override.set("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml")
-    tree.write(path, encoding="utf-8", xml_declaration=True)
+    tree.write(str(path), encoding="utf-8", xml_declaration=True)
 
 
 def ensure_comments_relationship(workdir: Path) -> None:
     rels = workdir / "word" / "_rels" / "document.xml.rels"
-    tree = ET.parse(rels)
+    tree = LET.parse(str(rels))
     root = tree.getroot()
     rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
     if any(child.attrib.get("Type") == rel_type for child in root):
-        tree.write(rels, encoding="utf-8", xml_declaration=True)
+        tree.write(str(rels), encoding="utf-8", xml_declaration=True)
         return
     used = {child.attrib.get("Id", "") for child in root}
     n = 1
     while f"rId{n}" in used:
         n += 1
-    rel = ET.SubElement(root, qname(PKG_REL_NS, "Relationship"))
+    rel = LET.SubElement(root, qname(PKG_REL_NS, "Relationship"))
     rel.set("Id", f"rId{n}")
     rel.set("Type", rel_type)
     rel.set("Target", "comments.xml")
-    tree.write(rels, encoding="utf-8", xml_declaration=True)
+    tree.write(str(rels), encoding="utf-8", xml_declaration=True)
 
 
-def add_comment_node(comments_root: ET.Element, comment_id: int, text: str) -> None:
-    comment = ET.SubElement(comments_root, qname(W_NS, "comment"))
+def add_comment_node(comments_root, comment_id: int, text: str) -> None:
+    sub_element = LET.SubElement if isinstance(comments_root, LET._Element) else ET.SubElement
+    comment = sub_element(comments_root, qname(W_NS, "comment"))
     comment.set(qname(W_NS, "id"), str(comment_id))
     comment.set(qname(W_NS, "author"), "thesis format skill")
     comment.set(qname(W_NS, "date"), datetime.now(timezone.utc).isoformat())
-    p = ET.SubElement(comment, qname(W_NS, "p"))
+    comment.set(qname(W_NS, "initials"), "TF")
+    p = sub_element(comment, qname(W_NS, "p"))
     for line_no, line in enumerate(text.splitlines()):
         if line_no:
-            ET.SubElement(p, qname(W_NS, "br"))
-        r = ET.SubElement(p, qname(W_NS, "r"))
-        t = ET.SubElement(r, qname(W_NS, "t"))
+            sub_element(p, qname(W_NS, "br"))
+        r = sub_element(p, qname(W_NS, "r"))
+        t = sub_element(r, qname(W_NS, "t"))
         t.text = line
 
 
-def add_comment_marker(paragraph: ET.Element, comment_id: int) -> None:
-    start = ET.Element(qname(W_NS, "commentRangeStart"))
+def add_comment_marker(paragraph, comment_id: int) -> None:
+    start = LET.Element(qname(W_NS, "commentRangeStart"))
     start.set(qname(W_NS, "id"), str(comment_id))
-    end = ET.Element(qname(W_NS, "commentRangeEnd"))
+    end = LET.Element(qname(W_NS, "commentRangeEnd"))
     end.set(qname(W_NS, "id"), str(comment_id))
-    ref_run = ET.Element(qname(W_NS, "r"))
-    ref = ET.SubElement(ref_run, qname(W_NS, "commentReference"))
+    ref_run = LET.Element(qname(W_NS, "r"))
+    ref = LET.SubElement(ref_run, qname(W_NS, "commentReference"))
     ref.set(qname(W_NS, "id"), str(comment_id))
-    paragraph.insert(0, start)
+    insert_at = 1 if len(paragraph) and paragraph[0].tag == qname(W_NS, "pPr") else 0
+    paragraph.insert(insert_at, start)
     paragraph.append(end)
     paragraph.append(ref_run)
 
@@ -4423,7 +4428,7 @@ def create_annotated_docx(source: Path, target: Path, issues: Iterable[Issue]) -
         next_id = (max(existing_ids) + 1) if existing_ids else 0
 
         document_xml = tmpdir / "word" / "document.xml"
-        doc_tree = ET.parse(document_xml)
+        doc_tree = LET.parse(str(document_xml))
         doc_root = doc_tree.getroot()
         paragraphs = doc_root.findall(f".//{qname(W_NS, 'body')}/{qname(W_NS, 'p')}")
         issues_by_paragraph: dict[int, list[Issue]] = {}
@@ -4441,8 +4446,8 @@ def create_annotated_docx(source: Path, target: Path, issues: Iterable[Issue]) -
             add_comment_node(comments_root, comment_id, _merge_comment_message(merged_issues))
             add_comment_marker(paragraphs[paragraph_index], comment_id)
 
-        comments_tree.write(tmpdir / "word" / "comments.xml", encoding="utf-8", xml_declaration=True)
-        doc_tree.write(document_xml, encoding="utf-8", xml_declaration=True)
+        comments_tree.write(str(tmpdir / "word" / "comments.xml"), encoding="utf-8", xml_declaration=True)
+        doc_tree.write(str(document_xml), encoding="utf-8", xml_declaration=True)
         ensure_content_type(tmpdir)
         ensure_comments_relationship(tmpdir)
         write_zip_from_dir(tmpdir, target)

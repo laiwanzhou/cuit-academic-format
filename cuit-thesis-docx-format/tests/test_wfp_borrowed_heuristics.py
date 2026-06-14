@@ -1,6 +1,10 @@
 import importlib.util
 import sys
+import zipfile
 from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from lxml import etree as LET
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,3 +137,62 @@ def test_inline_heading_body_split_rebuilds_runs_conservatively():
     assert [run.text for run in paragraph.runs] == ["1.1 研究背景。", "这里是正文内容。"]
     assert paragraph.runs[0].bold is True
     assert paragraph.runs[1].bold is False
+
+
+def test_annotated_docx_keeps_paragraph_properties_before_comment_markers(tmp_path):
+    mod = load_module()
+    source = tmp_path / "source.docx"
+    target = tmp_path / "comments.docx"
+    document = mod.Document()
+    paragraph = document.add_paragraph("正文段落")
+    paragraph.alignment = mod.ALIGN_JUSTIFIED
+    document.save(str(source))
+    issue = mod.Issue(
+        paragraph_index=0,
+        rule_key="body",
+        text_type="body paragraph",
+        text_excerpt="正文段落",
+        current="行距不符合要求",
+        expected="正文格式正确。",
+        message="",
+        category="body",
+    )
+
+    mod.create_annotated_docx(source, target, [issue])
+
+    with zipfile.ZipFile(target) as zf:
+        root = ET.fromstring(zf.read("word/document.xml"))
+    body = root.find(f".//{mod.qname(mod.W_NS, 'body')}")
+    paragraph_xml = next(child for child in body if child.tag == mod.qname(mod.W_NS, "p"))
+    child_tags = [child.tag for child in paragraph_xml]
+
+    assert child_tags[0] == mod.qname(mod.W_NS, "pPr")
+    assert mod.qname(mod.W_NS, "commentRangeStart") in child_tags[1:]
+
+
+def test_annotated_docx_preserves_ignorable_namespace_declarations(tmp_path):
+    mod = load_module()
+    source = tmp_path / "source.docx"
+    target = tmp_path / "comments.docx"
+    document = mod.Document()
+    document.add_paragraph("正文段落")
+    document.save(str(source))
+    issue = mod.Issue(
+        paragraph_index=0,
+        rule_key="body",
+        text_type="body paragraph",
+        text_excerpt="正文段落",
+        current="行距不符合要求",
+        expected="正文格式正确。",
+        message="",
+        category="body",
+    )
+
+    mod.create_annotated_docx(source, target, [issue])
+
+    with zipfile.ZipFile(target) as zf:
+        root = LET.fromstring(zf.read("word/document.xml"))
+    ignorable = root.get("{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable", "")
+
+    for prefix in ignorable.split():
+        assert prefix in root.nsmap
